@@ -399,7 +399,16 @@ impl EscInfo {
         if !self.detected {
             return "未检测到".to_string();
         }
-        let prefix = if self.layout_rev == 33 || self.firmware_name.to_lowercase().contains("bluejay") {
+        let prefix = if self.interface_mode == FOURWAY_MODE_ARM_BLB {
+            if self.firmware_name.to_lowercase().contains("blheli") {
+                "BLHeli_32"
+            } else {
+                "AM32"
+            }
+        } else if self.layout_rev == 33
+            || self.layout_rev >= 200
+            || self.firmware_name.to_lowercase().contains("bluejay")
+        {
             "Bluejay"
         } else {
             "BLHeli_S"
@@ -722,9 +731,36 @@ const MSP_MOTOR_CONFIG: u8 = 131;
 const MSP_UID: u8 = 160;
 const MSP_SET_PASSTHROUGH: u8 = 245;
 
+/// 解析 Betaflight `MSP_BUILD_INFO` 响应：
+/// - `0..11`: 构建日期 (ASCII，如 `"Dec  8 2026"`)
+/// - `11..19`: 构建时间 (ASCII，如 `"10:44:55"`)
+/// - `19..26`: Git 短哈希 (ASCII，如 `"7434fc3"`)
+/// - `26..`: 二进制编译选项 `uint16_t[]` (`sbufWriteBuildInfoFlags`)，不能直接当字符串显示
+pub fn parse_msp_build_info(data: &[u8]) -> String {
+    if data.len() >= 19 && data[0..19].iter().all(|&b| b.is_ascii_graphic() || b == b' ') {
+        let date = String::from_utf8_lossy(&data[0..11]).trim().to_string();
+        let time = String::from_utf8_lossy(&data[11..19]).trim().to_string();
+        if data.len() >= 26 && data[19..26].iter().all(|&b| b.is_ascii_graphic()) {
+            let rev = String::from_utf8_lossy(&data[19..26]).trim().to_string();
+            return format!("{} {} ({})", date, time, rev);
+        }
+        return format!("{} {}", date, time).trim().to_string();
+    }
+
+    let ascii_prefix: Vec<u8> = data
+        .iter()
+        .copied()
+        .take_while(|&b| b.is_ascii_graphic() || b == b' ')
+        .collect();
+    String::from_utf8_lossy(&ascii_prefix).trim().to_string()
+}
+
 pub struct MspClient<'a> {
     port: &'a mut dyn SerialPort,
 }
+
+const MSP_REBOOT_MODE_BOOTLOADER_ROM: u8 = 1;
+const MSP_REBOOT_MODE_BOOTLOADER_FLASH: u8 = 4;
 
 impl<'a> MspClient<'a> {
     pub fn new(port: &'a mut dyn SerialPort) -> Self {
@@ -888,10 +924,7 @@ impl<'a> MspClient<'a> {
             }
         }
         if let Ok(d) = self.request(MSP_BUILD_INFO, &[]) {
-            info.build_info = String::from_utf8_lossy(&d)
-                .trim_matches(char::from(0))
-                .trim()
-                .to_string();
+            info.build_info = parse_msp_build_info(&d);
         }
         if let Ok(d) = self.request(MSP_UID, &[]) {
             info.uid = d.iter().map(|b| format!("{:02X}", b)).collect::<Vec<_>>().join("");
@@ -911,12 +944,66 @@ impl<'a> MspClient<'a> {
         Ok(info)
     }
 
-    /// 请求飞控重启进入 ROM Bootloader (DFU 模式): MSP_REBOOT payload = [4]
+    /// 请求飞控重启进入 ROM Bootloader (DFU 模式): MSP_REBOOT payload = [1] (MSP_REBOOT_BOOTLOADER_ROM)
     pub fn reboot_to_bootloader(&mut self) -> Result<()> {
-        self.send_request(MSP_REBOOT, &[4])?;
-        // 飞控会立即断开 USB 重启，因此读取响应允许超时
-        let _ = self.read_response(MSP_REBOOT, Duration::from_millis(250));
-        Ok(())
+        let _ = self.port.clear(ClearBuffer::Input);
+        self.send_request(MSP_REBOOT, &[MSP_REBOOT_MODE_BOOTLOADER_ROM])?;
+
+        match self.read_response(MSP_REBOOT, Duration::from_millis(450)) {
+            Ok(_) => {
+                // 留出极短时间让飞控完成 USB 响应发送并跳转至 Bootloader
+                thread::sleep(Duration::from_millis(80));
+                Ok(())
+            }
+            Err(e) if e.0.contains("$M!") => {
+                // 若个别板卡仅支持 Flash Bootloader (mode=4)，尝试一次兼容回退；若仍拒绝则提示解锁/配置问题
+                let _ = self.port.clear(ClearBuffer::Input);
+                self.send_request(MSP_REBOOT, &[MSP_REBOOT_MODE_BOOTLOADER_FLASH])?;
+                match self.read_response(MSP_REBOOT, Duration::from_millis(400)) {
+                    Ok(_) => {
+                        thread::sleep(Duration::from_millis(80));
+                        Ok(())
+                    }
+                    Err(e2) => Err(FlasherError(format!(
+                        "飞控拒绝进入 Bootloader（请确认未解锁/未处于武装状态）: {} / {}",
+                        e.0, e2.0
+                    ))),
+                }
+            }
+            Err(_) => {
+                // 若 MSP 超时（可能停留在 4-Way 透传或 CLI 模式），先尝试退出 4-Way 再重发 MSP_REBOOT [1]，否则尝试 CLI `bl`
+                let exit_frame = [FOURWAY_LOCAL_ESC, CMD_INTERFACE_EXIT, 0x00, 0x00, 0x01, 0x00, 0x4D, 0x45];
+                let _ = self.port.write_all(&exit_frame);
+                let _ = self.port.flush();
+                thread::sleep(Duration::from_millis(180));
+                let _ = self.port.clear(ClearBuffer::Input);
+
+                if self.send_request(MSP_REBOOT, &[MSP_REBOOT_MODE_BOOTLOADER_ROM]).is_ok() {
+                    match self.read_response(MSP_REBOOT, Duration::from_millis(400)) {
+                        Ok(_) => {
+                            thread::sleep(Duration::from_millis(80));
+                            return Ok(());
+                        }
+                        Err(e) if e.0.contains("$M!") => {
+                            return Err(FlasherError(format!(
+                                "飞控拒绝进入 Bootloader（请确认未解锁/未处于武装状态）: {}",
+                                e.0
+                            )));
+                        }
+                        Err(_) => {}
+                    }
+                }
+
+                // 尝试 CLI `bl rom` / `bl` 命令（若飞控正处于 CLI 模式）
+                let _ = self.port.write_all(b"#\r\n");
+                let _ = self.port.flush();
+                thread::sleep(Duration::from_millis(150));
+                let _ = self.port.write_all(b"bl rom\r\n");
+                let _ = self.port.flush();
+                thread::sleep(Duration::from_millis(120));
+                Ok(())
+            }
+        }
     }
 
     /// 进入 4-Way Interface 电调透传模式，返回飞控报告的电调数量
@@ -946,22 +1033,33 @@ pub fn apply_betaflight_diff_all(
     log: &dyn Fn(LogLevel, String),
     progress: &dyn Fn(f32),
 ) -> Result<()> {
+    let prev_timeout = port.timeout();
+    let _ = port.set_timeout(Duration::from_millis(8));
+    let res = apply_betaflight_diff_all_inner(port, diff, cancel, log, progress);
+    let _ = port.set_timeout(prev_timeout);
+    res
+}
+
+fn apply_betaflight_diff_all_inner(
+    port: &mut dyn SerialPort,
+    diff: &LoadedDiffAll,
+    cancel: &Arc<AtomicBool>,
+    log: &dyn Fn(LogLevel, String),
+    progress: &dyn Fn(f32),
+) -> Result<()> {
     let _ = port.clear(ClearBuffer::All);
 
-    // 发送 '#' 进入 Betaflight CLI 模式
+    // 发送 '#' 进入 Betaflight CLI 模式（收到提示符 "# " 即继续，避免固定长延时）
     log(LogLevel::Info, "正在发送 '#' 进入 Betaflight CLI 模式...".into());
     port.write_all(b"#\r\n")?;
     port.flush()?;
-    thread::sleep(Duration::from_millis(450));
 
-    // 清空 CLI 欢迎横幅
-    let banner = drain_serial_string(port, Duration::from_millis(400));
+    let banner = read_cli_until_prompt(port, Duration::from_millis(750), Duration::from_millis(120));
     if !banner.contains('#') && !banner.to_lowercase().contains("cli") {
         // 再尝试一次 '#'
         port.write_all(b"#\r\n")?;
         port.flush()?;
-        thread::sleep(Duration::from_millis(350));
-        let _ = drain_serial_string(port, Duration::from_millis(300));
+        let _ = read_cli_until_prompt(port, Duration::from_millis(600), Duration::from_millis(120));
     }
 
     let total = diff.commands.len().max(1);
@@ -976,14 +1074,17 @@ pub fn apply_betaflight_diff_all(
         port.write_all(line.as_bytes())?;
         port.flush()?;
 
-        // 等待飞控回显与执行完成（给串口缓冲区留出稳定余量）
-        let wait_ms = if cmd.starts_with("defaults") || cmd.starts_with("batch") {
-            120
+        // 等待飞控输出完成并以 CLI 提示符 "# " 结束（正常命令通常 1~5ms 即返回）
+        let max_wait = if cmd.starts_with("defaults")
+            || cmd.starts_with("batch")
+            || cmd.starts_with("reset")
+            || cmd.starts_with("resource")
+        {
+            Duration::from_millis(1200)
         } else {
-            28
+            Duration::from_millis(250)
         };
-        thread::sleep(Duration::from_millis(wait_ms));
-        let echo = drain_serial_string(port, Duration::from_millis(25));
+        let echo = read_cli_until_prompt(port, max_wait, Duration::from_millis(18));
 
         if echo.contains("###ERROR") || echo.contains("Invalid") {
             error_count += 1;
@@ -991,7 +1092,7 @@ pub fn apply_betaflight_diff_all(
                 LogLevel::Warn,
                 format!("CLI 命令警告 [{}]: {}", cmd, echo.trim().replace('\n', " | ")),
             );
-        } else if idx % 15 == 0 || idx + 1 == total {
+        } else if idx % 25 == 0 || idx + 1 == total {
             log(
                 LogLevel::Cli,
                 format!("CLI ({}/{}): {}", idx + 1, total, cmd),
@@ -1012,18 +1113,49 @@ pub fn apply_betaflight_diff_all(
     );
     port.write_all(b"save\r\n")?;
     port.flush()?;
-    thread::sleep(Duration::from_millis(500));
+    let _ = read_cli_until_prompt(port, Duration::from_millis(450), Duration::from_millis(80));
     Ok(())
 }
 
-fn drain_serial_string(port: &mut dyn SerialPort, max_wait: Duration) -> String {
+fn cli_ends_with_prompt(buf: &[u8]) -> bool {
+    buf.ends_with(b"\r\n# ")
+        || buf.ends_with(b"\n# ")
+        || buf.ends_with(b"\r# ")
+        || buf == b"# "
+}
+
+fn read_cli_until_prompt(
+    port: &mut dyn SerialPort,
+    max_wait: Duration,
+    idle_after_data: Duration,
+) -> String {
     let start = Instant::now();
+    let mut last_data = Instant::now();
+    let mut got_any = false;
     let mut buf = [0u8; 512];
     let mut out = Vec::new();
+
     while start.elapsed() < max_wait {
         match port.read(&mut buf) {
-            Ok(n) if n > 0 => out.extend_from_slice(&buf[..n]),
-            _ => break,
+            Ok(n) if n > 0 => {
+                out.extend_from_slice(&buf[..n]);
+                got_any = true;
+                last_data = Instant::now();
+                if cli_ends_with_prompt(&out) {
+                    break;
+                }
+            }
+            Ok(_) => {
+                if got_any && last_data.elapsed() >= idle_after_data {
+                    break;
+                }
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::TimedOut => {
+                if got_any && last_data.elapsed() >= idle_after_data {
+                    break;
+                }
+            }
+            Err(_) => break,
         }
     }
     String::from_utf8_lossy(&out).to_string()
@@ -1060,6 +1192,102 @@ pub fn detect_dfu_device_info() -> Option<String> {
     None
 }
 
+/// DfuSe 扇区定义（解析自 USB DFU 接口字符串，例如 `@Internal Flash  /0x08000000/04*016Kg,01*064Kg,07*128Kg`）
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DfuSectorRun {
+    pub start_address: u32,
+    pub num_pages: u32,
+    pub page_size: u32,
+    pub writable: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DfuMemoryRegion {
+    pub name: String,
+    pub start_address: u32,
+    pub total_size: u32,
+    pub alt_setting: u8,
+    pub sectors: Vec<DfuSectorRun>,
+}
+
+/// 解析 DfuSe 内存布局字符串描述符
+pub fn parse_dfuse_memory_descriptor(desc: &str, alt_setting: u8) -> Option<DfuMemoryRegion> {
+    let cleaned: String = desc
+        .chars()
+        .filter(|c| c.is_ascii() && (*c as u8) >= 0x20 && (*c as u8) <= 0x7E)
+        .collect();
+    let parts: Vec<&str> = cleaned.split('/').collect();
+    if parts.len() < 3 || !parts[0].trim().starts_with('@') {
+        return None;
+    }
+    let name = parts[0].trim().trim_start_matches('@').trim().to_string();
+    let addr_str = parts[1].trim();
+    let start_address = if let Some(hex) = addr_str.strip_prefix("0x").or_else(|| addr_str.strip_prefix("0X")) {
+        u32::from_str_radix(hex, 16).ok()?
+    } else {
+        addr_str.parse::<u32>().ok()?
+    };
+
+    let mut cur_addr = start_address;
+    let mut total_size = 0u32;
+    let mut sectors = Vec::new();
+
+    for raw_run in parts[2].split(',') {
+        let run = raw_run.trim();
+        if run.is_empty() {
+            continue;
+        }
+        let star_pos = run.find('*')?;
+        let num_pages = run[..star_pos].trim().parse::<u32>().ok()?;
+        let size_part = run[star_pos + 1..].trim();
+        if size_part.len() < 2 {
+            return None;
+        }
+
+        // 末尾属性字母 ('a'..'g'，bit2 表示可写)
+        let attr_ch = size_part.chars().last()?;
+        let attr_val = (attr_ch as i32) - ('`' as i32);
+        let writable = (1..=7).contains(&attr_val) && (attr_val & 4) != 0;
+
+        let without_attr = size_part[..size_part.len() - 1].trim();
+        let (num_str, mult) = if let Some(s) = without_attr.strip_suffix('K').or_else(|| without_attr.strip_suffix('k')) {
+            (s.trim(), 1024u32)
+        } else if let Some(s) = without_attr.strip_suffix('M').or_else(|| without_attr.strip_suffix('m')) {
+            // 与 Betaflight Configurator 一致，DfuSe 描述符中部分厂商误写 M 实际为 K
+            (s.trim(), 1024u32)
+        } else {
+            (without_attr, 1u32)
+        };
+        let base_size = num_str.parse::<u32>().ok()?;
+        let page_size = base_size.checked_mul(mult)?;
+        if page_size == 0 || num_pages == 0 {
+            return None;
+        }
+
+        sectors.push(DfuSectorRun {
+            start_address: cur_addr,
+            num_pages,
+            page_size,
+            writable,
+        });
+        let run_bytes = num_pages.checked_mul(page_size)?;
+        cur_addr = cur_addr.checked_add(run_bytes)?;
+        total_size = total_size.checked_add(run_bytes)?;
+    }
+
+    if sectors.is_empty() {
+        return None;
+    }
+
+    Some(DfuMemoryRegion {
+        name,
+        start_address,
+        total_size,
+        alt_setting,
+        sectors,
+    })
+}
+
 /// STM32 / AT32 DfuSe 1.1a USB 刷写实现
 pub fn flash_betaflight_usb_dfu(
     fw: &LoadedFirmware,
@@ -1080,11 +1308,80 @@ pub fn flash_betaflight_usb_dfu(
         })
         .ok_or_else(|| FlasherError("未找到 STM32/AT32 USB DFU 设备 (0483:DF11 / 2E3C:DF11)".into()))?;
 
-    let handle = target_dev.open()?;
-    handle.claim_interface(0)?;
+    let handle = target_dev.open().map_err(|e| {
+        #[cfg(target_os = "windows")]
+        {
+            FlasherError(format!(
+                "无法打开 USB DFU 设备 ({})。在 Windows 上请使用 ImpulseRC Driver Fixer 或 Zadig 为 \"STM32 BOOTLOADER\" 安装 WinUSB 驱动。",
+                e
+            ))
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            FlasherError::from(e)
+        }
+    })?;
+    handle.claim_interface(0).map_err(|e| {
+        #[cfg(target_os = "windows")]
+        {
+            FlasherError(format!(
+                "无法占用 USB DFU 接口 ({})。请检查是否被其他地面站占用，或确认已安装 WinUSB 驱动。",
+                e
+            ))
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            FlasherError::from(e)
+        }
+    })?;
     let _ = handle.set_alternate_setting(0, 0);
 
-    let timeout = Duration::from_secs(5);
+    // 解析 DFU 功能描述符的 wTransferSize 以及各 alternate setting 的 Flash 扇区布局
+    let mut transfer_size: usize = 2048;
+    let mut internal_flash: Option<DfuMemoryRegion> = None;
+    if let Ok(cfg_desc) = target_dev.active_config_descriptor() {
+        for iface in cfg_desc.interfaces() {
+            if iface.number() != 0 {
+                continue;
+            }
+            for desc in iface.descriptors() {
+                let extra = desc.extra();
+                let mut pos = 0usize;
+                while pos + 2 <= extra.len() {
+                    let b_len = extra[pos] as usize;
+                    if b_len == 0 || pos + b_len > extra.len() {
+                        break;
+                    }
+                    // DFU Functional Descriptor: bDescriptorType = 0x21, wTransferSize at offset 5..7
+                    if extra[pos + 1] == 0x21 && b_len >= 7 {
+                        let reported = u16::from_le_bytes([extra[pos + 5], extra[pos + 6]]) as usize;
+                        if (64..=4096).contains(&reported) {
+                            transfer_size = reported;
+                        }
+                    }
+                    pos += b_len;
+                }
+
+                if let Some(str_idx) = desc.description_string_index() {
+                    if let Ok(str_val) = handle.read_string_descriptor_ascii(str_idx) {
+                        for sub in str_val.split('@').skip(1) {
+                            let region_str = format!("@{}", sub);
+                            if let Some(region) = parse_dfuse_memory_descriptor(&region_str, desc.setting_number()) {
+                                let lower = region.name.to_ascii_lowercase();
+                                if lower.contains("internal") && lower.contains("flash") {
+                                    internal_flash = Some(region);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let ctrl_timeout = Duration::from_secs(15);
+    let erase_timeout = Duration::from_secs(40);
     let req_out = rusb::request_type(
         rusb::Direction::Out,
         rusb::RequestType::Class,
@@ -1096,36 +1393,55 @@ pub fn flash_betaflight_usb_dfu(
         rusb::Recipient::Interface,
     );
 
-    let get_status = |h: &rusb::DeviceHandle<rusb::GlobalContext>| -> Result<(u8, u32, u8)> {
+    let get_status = |h: &rusb::DeviceHandle<rusb::GlobalContext>, to: Duration| -> Result<(u8, u32, u8)> {
         let mut buf = [0u8; 6];
-        h.read_control(req_in, DFU_GETSTATUS, 0, 0, &mut buf, timeout)?;
+        h.read_control(req_in, DFU_GETSTATUS, 0, 0, &mut buf, to)?;
         let status = buf[0];
         let poll_ms = (buf[1] as u32) | ((buf[2] as u32) << 8) | ((buf[3] as u32) << 16);
         let state = buf[4];
         Ok((status, poll_ms, state))
     };
 
+    let sleep_respecting_cancel = |ms: u32| -> Result<()> {
+        let total = Duration::from_millis(ms as u64);
+        let start = Instant::now();
+        while start.elapsed() < total {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(FlasherError("用户已取消 DFU 固件刷写".into()));
+            }
+            let rem = total - start.elapsed();
+            thread::sleep(rem.min(Duration::from_millis(80)));
+        }
+        Ok(())
+    };
+
     let clear_to_idle = |h: &rusb::DeviceHandle<rusb::GlobalContext>| -> Result<()> {
-        for _ in 0..8 {
-            let (status, poll_ms, state) = get_status(h)?;
+        for _ in 0..16 {
+            let (status, poll_ms, state) = get_status(h, ctrl_timeout)?;
             if state == 2 && status == 0 {
                 // dfuIDLE
                 return Ok(());
             }
             if state == 10 {
                 // dfuERROR
-                h.write_control(req_out, DFU_CLRSTATUS, 0, 0, &[], timeout)?;
-            } else {
-                h.write_control(req_out, DFU_ABORT, 0, 0, &[], timeout)?;
+                h.write_control(req_out, DFU_CLRSTATUS, 0, 0, &[], ctrl_timeout)?;
+            } else if state == 5 || state == 9 {
+                // dfuDNLOAD_IDLE (5) / dfuUPLOAD_IDLE (9)
+                h.write_control(req_out, DFU_ABORT, 0, 0, &[], ctrl_timeout)?;
+            } else if state == 4 {
+                // dfuDNBUSY：部分 H7 Bootloader 擦除后卡滞于 dfuDNBUSY，先 CLRSTATUS 解除
+                h.write_control(req_out, DFU_CLRSTATUS, 0, 0, &[], ctrl_timeout)?;
             }
-            thread::sleep(Duration::from_millis(poll_ms.max(10) as u64));
+            sleep_respecting_cancel(poll_ms.clamp(10, 5000))?;
         }
         Ok(())
     };
 
-    let wait_dnload_idle = |h: &rusb::DeviceHandle<rusb::GlobalContext>| -> Result<()> {
-        for _ in 0..200 {
-            let (status, poll_ms, state) = get_status(h)?;
+    let wait_dnload_idle = |h: &rusb::DeviceHandle<rusb::GlobalContext>, is_erase: bool| -> Result<()> {
+        let status_to = if is_erase { erase_timeout } else { ctrl_timeout };
+        let start = Instant::now();
+        for attempt in 0..200 {
+            let (status, poll_ms, state) = get_status(h, status_to)?;
             if status != 0 {
                 return Err(FlasherError(format!(
                     "DFU 传输状态错误: status={}, state={}",
@@ -1136,22 +1452,94 @@ pub fn flash_betaflight_usb_dfu(
                 // dfuDNLOAD-IDLE (5) 或 dfuIDLE (2)
                 return Ok(());
             }
-            thread::sleep(Duration::from_millis(poll_ms.clamp(5, 500) as u64));
+            // DfuSe 规范：首次 GETSTATUS 返回 dfuDNBUSY (4) 并附带设备所需的完整 bwPollTimeout
+            // 必须足额等待 poll_ms（不可截断到 500ms），否则擦除大扇区期间继续发控制包会超时
+            let wait_ms = poll_ms.clamp(5, 35_000);
+            sleep_respecting_cancel(wait_ms)?;
+
+            // 若在擦除后已等待足额 bwPollTimeout（>= 2.5s 或多轮 >= 500ms）仍卡在 dfuDNBUSY（STM32H743 Rev.V 已知问题），尝试清状态恢复
+            if is_erase && state == 4 && attempt >= 1 && (poll_ms >= 500 || start.elapsed() >= Duration::from_millis(2500)) {
+                let _ = clear_to_idle(h);
+                return Ok(());
+            }
         }
         Err(FlasherError("等待 DFU 操作完成超时".into()))
     };
 
     clear_to_idle(&handle)?;
 
-    // 1. 全片擦除 (DfuSe Mass Erase: command 0x41 无地址参数)
-    log(LogLevel::Info, "DFU: 正在执行飞控全片 Flash 擦除 (Mass Erase)...".into());
-    progress(0.05);
-    handle.write_control(req_out, DFU_DNLOAD, 0, 0, &[0x41], timeout)?;
-    wait_dnload_idle(&handle)?;
-    log(LogLevel::Success, "DFU: Flash 擦除完成，开始写入 Betaflight 固件...".into());
+    // 1. 擦除 Flash：优先根据 DfuSe 描述符逐扇区/页擦除（避免 STM32F405 等大 Flash 芯片全局 Mass Erase 超时）
+    if let Some(ref region) = internal_flash {
+        if region.alt_setting != 0 {
+            let _ = handle.set_alternate_setting(0, region.alt_setting);
+            clear_to_idle(&handle)?;
+        }
 
-    // 2. 按 2048 字节分块写入所有 HEX 段
-    const TRANSFER_SIZE: usize = 2048;
+        let mut all_pages: Vec<(u32, u32)> = Vec::new();
+        for sec in &region.sectors {
+            for p in 0..sec.num_pages {
+                let addr = sec.start_address + p * sec.page_size;
+                all_pages.push((addr, sec.page_size));
+            }
+        }
+
+        // 若总页数 <= 128（STM32 F3/F4/F7/H7/G4），逐扇区全擦；超大页数器件（如 AT32 1000+ 页）仅擦固件覆盖页与前 128KB 配置区
+        let pages_to_erase: Vec<(u32, u32)> = if all_pages.len() <= 128 {
+            all_pages
+        } else {
+            let config_end = region.start_address.saturating_add(0x20000);
+            all_pages
+                .into_iter()
+                .filter(|&(p_start, p_size)| {
+                    let p_end = p_start + p_size - 1;
+                    p_start < config_end
+                        || fw.segments.iter().any(|seg| {
+                            let s_start = seg.start_addr;
+                            let s_end = seg.start_addr + (seg.data.len() as u32).saturating_sub(1);
+                            !seg.data.is_empty() && p_start <= s_end && p_end >= s_start
+                        })
+                })
+                .collect()
+        };
+
+        log(
+            LogLevel::Info,
+            format!(
+                "DFU: 已识别 {} ({} KB, wTransferSize={})，正在按扇区/页擦除 ({} 步)...",
+                region.name,
+                region.total_size / 1024,
+                transfer_size,
+                pages_to_erase.len()
+            ),
+        );
+
+        let total_erase = pages_to_erase.len().max(1);
+        for (idx, &(page_addr, _page_size)) in pages_to_erase.iter().enumerate() {
+            if cancel.load(Ordering::Relaxed) {
+                let _ = handle.write_control(req_out, DFU_ABORT, 0, 0, &[], ctrl_timeout);
+                return Err(FlasherError("用户已取消 DFU 固件擦除".into()));
+            }
+            let cmd = [
+                0x41,
+                (page_addr & 0xFF) as u8,
+                ((page_addr >> 8) & 0xFF) as u8,
+                ((page_addr >> 16) & 0xFF) as u8,
+                ((page_addr >> 24) & 0xFF) as u8,
+            ];
+            handle.write_control(req_out, DFU_DNLOAD, 0, 0, &cmd, erase_timeout)?;
+            wait_dnload_idle(&handle, true)?;
+            progress(0.02 + 0.16 * ((idx + 1) as f32 / total_erase as f32));
+        }
+        log(LogLevel::Success, "DFU: Flash 扇区擦除完成，开始写入 Betaflight 固件...".into());
+    } else {
+        log(LogLevel::Info, "DFU: 正在执行飞控全片 Flash 擦除 (Mass Erase)...".into());
+        progress(0.05);
+        handle.write_control(req_out, DFU_DNLOAD, 0, 0, &[0x41], erase_timeout)?;
+        wait_dnload_idle(&handle, true)?;
+        log(LogLevel::Success, "DFU: Flash 擦除完成，开始写入 Betaflight 固件...".into());
+    }
+
+    // 2. 按 wTransferSize 分块写入所有 HEX 段
     let total_bytes = fw.total_bytes.max(1);
     let mut written_bytes = 0usize;
 
@@ -1159,12 +1547,12 @@ pub fn flash_betaflight_usb_dfu(
         let mut offset = 0usize;
         while offset < seg.data.len() {
             if cancel.load(Ordering::Relaxed) {
-                let _ = handle.write_control(req_out, DFU_ABORT, 0, 0, &[], timeout);
+                let _ = handle.write_control(req_out, DFU_ABORT, 0, 0, &[], ctrl_timeout);
                 return Err(FlasherError("用户已取消 DFU 固件刷写".into()));
             }
 
             let addr = seg.start_addr + offset as u32;
-            let chunk_len = (seg.data.len() - offset).min(TRANSFER_SIZE);
+            let chunk_len = (seg.data.len() - offset).min(transfer_size);
             let chunk = &seg.data[offset..offset + chunk_len];
 
             // Set Address Pointer (0x21 + 4字节小端地址)
@@ -1175,16 +1563,16 @@ pub fn flash_betaflight_usb_dfu(
                 ((addr >> 16) & 0xFF) as u8,
                 ((addr >> 24) & 0xFF) as u8,
             ];
-            handle.write_control(req_out, DFU_DNLOAD, 0, 0, &addr_cmd, timeout)?;
-            wait_dnload_idle(&handle)?;
+            handle.write_control(req_out, DFU_DNLOAD, 0, 0, &addr_cmd, ctrl_timeout)?;
+            wait_dnload_idle(&handle, false)?;
 
             // 发送数据块 (wValue = 2 表示偏移 0，因为上面刚设置了精确地址指针)
-            handle.write_control(req_out, DFU_DNLOAD, 2, 0, chunk, timeout)?;
-            wait_dnload_idle(&handle)?;
+            handle.write_control(req_out, DFU_DNLOAD, 2, 0, chunk, ctrl_timeout)?;
+            wait_dnload_idle(&handle, false)?;
 
             offset += chunk_len;
             written_bytes += chunk_len;
-            progress(0.10 + 0.80 * (written_bytes as f32 / total_bytes as f32));
+            progress(0.18 + 0.72 * (written_bytes as f32 / total_bytes as f32));
         }
     }
 
@@ -1200,13 +1588,13 @@ pub fn flash_betaflight_usb_dfu(
             ((addr >> 16) & 0xFF) as u8,
             ((addr >> 24) & 0xFF) as u8,
         ];
-        handle.write_control(req_out, DFU_DNLOAD, 0, 0, &addr_cmd, timeout)?;
-        wait_dnload_idle(&handle)?;
+        handle.write_control(req_out, DFU_DNLOAD, 0, 0, &addr_cmd, ctrl_timeout)?;
+        wait_dnload_idle(&handle, false)?;
         clear_to_idle(&handle)?;
 
-        let verify_len = first_seg.data.len().min(256);
+        let verify_len = first_seg.data.len().min(transfer_size).min(256);
         let mut read_buf = vec![0u8; verify_len];
-        let _ = handle.read_control(req_in, DFU_UPLOAD, 2, 0, &mut read_buf, timeout)?;
+        let _ = handle.read_control(req_in, DFU_UPLOAD, 2, 0, &mut read_buf, ctrl_timeout)?;
         if read_buf[..verify_len] != first_seg.data[..verify_len] {
             return Err(FlasherError("DFU 固件回读校验失败：写入数据不一致！".into()));
         }
@@ -1224,11 +1612,11 @@ pub fn flash_betaflight_usb_dfu(
         ((start_addr >> 16) & 0xFF) as u8,
         ((start_addr >> 24) & 0xFF) as u8,
     ];
-    let _ = handle.write_control(req_out, DFU_DNLOAD, 0, 0, &addr_cmd, timeout);
-    let _ = wait_dnload_idle(&handle);
+    let _ = handle.write_control(req_out, DFU_DNLOAD, 0, 0, &addr_cmd, ctrl_timeout);
+    let _ = wait_dnload_idle(&handle, false);
     // 0 字节 DNLOAD + GETSTATUS 触发 Manifest/Leave
-    let _ = handle.write_control(req_out, DFU_DNLOAD, 0, 0, &[], timeout);
-    let _ = get_status(&handle);
+    let _ = handle.write_control(req_out, DFU_DNLOAD, 0, 0, &[], ctrl_timeout);
+    let _ = get_status(&handle, ctrl_timeout);
     let _ = handle.write_control(req_out, DFU_DETACH, 0, 0, &[], Duration::from_millis(200));
 
     progress(1.0);
@@ -1380,7 +1768,134 @@ const CMD_DEVICE_PAGE_ERASE: u8 = 0x39;
 const CMD_DEVICE_READ: u8 = 0x3A;
 const CMD_DEVICE_WRITE: u8 = 0x3B;
 
+const FOURWAY_MODE_SILABS_C2: u8 = 0;
+const FOURWAY_MODE_SILABS_BLB: u8 = 1;
+const FOURWAY_MODE_ATMEL_BLB: u8 = 2;
+const FOURWAY_MODE_ATMEL_SK: u8 = 3;
+const FOURWAY_MODE_ARM_BLB: u8 = 4;
+
 const ACK_OK: u8 = 0x00;
+const ACK_I_UNKNOWN_ERROR: u8 = 0x01;
+const ACK_I_INVALID_CMD: u8 = 0x02;
+const ACK_I_INVALID_CRC: u8 = 0x03;
+const ACK_I_VERIFY_ERROR: u8 = 0x04;
+const ACK_D_INVALID_COMMAND: u8 = 0x05;
+const ACK_D_COMMAND_FAILED: u8 = 0x06;
+const ACK_D_UNKNOWN_ERROR: u8 = 0x07;
+const ACK_I_INVALID_CHANNEL: u8 = 0x08;
+const ACK_I_INVALID_PARAM: u8 = 0x09;
+const ACK_D_GENERAL_ERROR: u8 = 0x0F;
+
+fn describe_fourway_ack(ack: u8) -> &'static str {
+    match ack {
+        ACK_OK => "OK",
+        ACK_I_UNKNOWN_ERROR => "未知接口错误",
+        ACK_I_INVALID_CMD => "无效指令 (ACK_I_INVALID_CMD)",
+        ACK_I_INVALID_CRC => "数据包 CRC 错误 (ACK_I_INVALID_CRC)",
+        ACK_I_VERIFY_ERROR => "校验失败 (ACK_I_VERIFY_ERROR)",
+        ACK_D_INVALID_COMMAND => "电调不支持该指令",
+        ACK_D_COMMAND_FAILED => "电调执行指令失败",
+        ACK_D_UNKNOWN_ERROR => "电调未知错误",
+        ACK_I_INVALID_CHANNEL => "无效电机通道 (ACK_I_INVALID_CHANNEL)",
+        ACK_I_INVALID_PARAM => "无效参数 (ACK_I_INVALID_PARAM)",
+        ACK_D_GENERAL_ERROR => "设备未响应/未进入Bootloader (ACK_D_GENERAL_ERROR)",
+        _ => "未知错误码",
+    }
+}
+
+/// 根据 4-Way InitFlash 返回的 MCU 签名与接口模式推导 Flash/EEPROM 参数
+#[derive(Debug, Clone, Copy)]
+pub struct EscMcuSpec {
+    pub name: &'static str,
+    pub eeprom_offset: u16,
+    pub eeprom_read_len: usize,
+    pub page_size: usize,
+    pub erase_page_multiplier: u8,
+    pub bootloader_addr: u16,
+    pub is_silabs: bool,
+    pub is_arm: bool,
+}
+
+impl EscMcuSpec {
+    pub fn from_init(sig: u16, mode: u8) -> Self {
+        match mode {
+            FOURWAY_MODE_SILABS_BLB | FOURWAY_MODE_SILABS_C2 => match sig {
+                0xE8B5 => Self {
+                    name: "EFM8BB51x",
+                    eeprom_offset: 0x3000,
+                    eeprom_read_len: 256,
+                    page_size: 2048,
+                    erase_page_multiplier: 4,
+                    bootloader_addr: 0xF000,
+                    is_silabs: true,
+                    is_arm: false,
+                },
+                0xE8B1 => Self {
+                    name: "EFM8BB10x",
+                    eeprom_offset: 0x1A00,
+                    eeprom_read_len: 256,
+                    page_size: 512,
+                    erase_page_multiplier: 1,
+                    bootloader_addr: 0x1C00,
+                    is_silabs: true,
+                    is_arm: false,
+                },
+                _ => Self {
+                    name: if sig == 0xE8B2 { "EFM8BB21x" } else { "SiLabs EFM8" },
+                    eeprom_offset: 0x1A00,
+                    eeprom_read_len: 256,
+                    page_size: 512,
+                    erase_page_multiplier: 1,
+                    bootloader_addr: 0x1C00,
+                    is_silabs: true,
+                    is_arm: false,
+                },
+            },
+            FOURWAY_MODE_ARM_BLB => match sig {
+                0x3506 | 0x1F32 => Self {
+                    name: if sig == 0x1F32 { "AT32F421" } else { "ARM64K" },
+                    eeprom_offset: 0xF800,
+                    eeprom_read_len: 176,
+                    page_size: 1024,
+                    erase_page_multiplier: 1,
+                    bootloader_addr: 0x1000,
+                    is_silabs: false,
+                    is_arm: true,
+                },
+                _ => Self {
+                    name: if sig == 0x1F06 { "STM32F051" } else { "ARM ESC" },
+                    eeprom_offset: 0x7C00,
+                    eeprom_read_len: 176,
+                    page_size: 1024,
+                    erase_page_multiplier: 1,
+                    bootloader_addr: 0x1000,
+                    is_silabs: false,
+                    is_arm: true,
+                },
+            },
+            FOURWAY_MODE_ATMEL_BLB | FOURWAY_MODE_ATMEL_SK => Self {
+                name: "Atmel AVR",
+                eeprom_offset: 0x0000,
+                eeprom_read_len: 128,
+                page_size: 128,
+                erase_page_multiplier: 1,
+                bootloader_addr: 0x1C00,
+                is_silabs: false,
+                is_arm: false,
+            },
+            _ => Self {
+                name: "Unknown MCU",
+                eeprom_offset: 0x1A00,
+                eeprom_read_len: 256,
+                page_size: 512,
+                erase_page_multiplier: 1,
+                bootloader_addr: 0x1C00,
+                is_silabs: false,
+                is_arm: false,
+            },
+        }
+    }
+}
 
 /// CRC-16/XMODEM (poly 0x1021, init 0x0000)，4-Way Interface 标准校验算法
 fn crc16_xmodem(data: &[u8]) -> u16 {
@@ -1449,6 +1964,12 @@ impl<'a> FourWayInterface<'a> {
                 header[0]
             )));
         }
+        if header[1] != cmd {
+            return Err(FlasherError(format!(
+                "4-Way 响应命令不匹配: 0x{:02X} (期望 0x{:02X})",
+                header[1], cmd
+            )));
+        }
 
         let resp_param_len = if header[4] == 0 { 256usize } else { header[4] as usize };
         let mut body = vec![0u8; resp_param_len + 3]; // params + ack + crc_hi + crc_lo
@@ -1470,8 +1991,10 @@ impl<'a> FourWayInterface<'a> {
         let ack = body[resp_param_len];
         if ack != ACK_OK {
             return Err(FlasherError(format!(
-                "4-Way 命令 0x{:02X} 返回错误 ACK=0x{:02X}",
-                cmd, ack
+                "4-Way 命令 0x{:02X} 返回错误 ACK=0x{:02X} ({})",
+                cmd,
+                ack,
+                describe_fourway_ack(ack)
             )));
         }
 
@@ -1504,51 +2027,106 @@ impl<'a> FourWayInterface<'a> {
         Ok(())
     }
 
+    /// 初始化与第 `esc_idx` (0-based) 颗电调的通信（带重试），返回 (signature, input_pin, interface_mode)
+    pub fn init_esc_with_retry(
+        &mut self,
+        esc_idx: u8,
+        attempts: usize,
+        retry_delay: Duration,
+    ) -> Result<(u16, u8, u8)> {
+        let max_attempts = attempts.max(1);
+        let mut last_err = FlasherError(format!("ESC {} 初始化失败", esc_idx + 1));
+        for attempt in 0..max_attempts {
+            if attempt > 0 {
+                thread::sleep(retry_delay);
+            }
+            match self.exchange(CMD_DEVICE_INIT_FLASH, 0, &[esc_idx]) {
+                Ok(resp) => {
+                    if resp.len() < 4 {
+                        last_err = FlasherError(format!("ESC {} 初始化响应过短", esc_idx + 1));
+                        continue;
+                    }
+                    let sig = ((resp[1] as u16) << 8) | (resp[0] as u16);
+                    let input_pin = resp[2];
+                    let mode = resp[3];
+                    return Ok((sig, input_pin, mode));
+                }
+                Err(e) => {
+                    last_err = e;
+                }
+            }
+        }
+        Err(last_err)
+    }
+
     /// 初始化与第 `esc_idx` (0-based) 颗电调的通信，返回 (signature, interface_mode)
     pub fn init_esc(&mut self, esc_idx: u8) -> Result<(u16, u8)> {
-        let resp = self.exchange(CMD_DEVICE_INIT_FLASH, 0, &[esc_idx])?;
-        if resp.len() < 4 {
-            return Err(FlasherError(format!("ESC {} 初始化响应过短", esc_idx + 1)));
-        }
-        let sig = ((resp[1] as u16) << 8) | (resp[0] as u16);
-        let mode = resp[3];
+        let (sig, _input_pin, mode) =
+            self.init_esc_with_retry(esc_idx, 5, Duration::from_millis(250))?;
         Ok((sig, mode))
     }
 
-    /// 读取电调 Flash/EEPROM 数据（支持大于 256 字节自动分包）
+    /// 读取电调 Flash/EEPROM 数据（支持大于 256 字节自动分包并自动重试）
     pub fn read_flash(&mut self, start_addr: u16, total_len: usize) -> Result<Vec<u8>> {
         let mut out = Vec::with_capacity(total_len);
         let mut offset = 0usize;
         while offset < total_len {
             let chunk = (total_len - offset).min(128);
             let len_byte = if chunk == 256 { 0 } else { chunk as u8 };
-            let data = self.exchange(CMD_DEVICE_READ, start_addr + offset as u16, &[len_byte])?;
-            out.extend_from_slice(&data);
+            let mut last_err = None;
+            let mut chunk_data = None;
+            for attempt in 0..3 {
+                if attempt > 0 {
+                    thread::sleep(Duration::from_millis(80));
+                }
+                match self.exchange(CMD_DEVICE_READ, start_addr + offset as u16, &[len_byte]) {
+                    Ok(data) => {
+                        chunk_data = Some(data);
+                        break;
+                    }
+                    Err(e) => last_err = Some(e),
+                }
+            }
+            match chunk_data {
+                Some(data) => out.extend_from_slice(&data),
+                None => return Err(last_err.unwrap()),
+            }
             offset += chunk;
         }
         Ok(out)
     }
 
-    /// 擦除 512 字节 Flash 页 (EFM8BB21/BB10 页索引: page_idx = addr / 512)
-    pub fn page_erase(&mut self, page_idx: u8) -> Result<()> {
-        // 绝对安全保护：禁止擦除 Bootloader 页 (0x1C00 / 512 = 14 及以上)
-        if page_idx >= 14 {
+    /// 擦除 SiLabs Flash 页（page_idx 始终按 512 字节单元寻址，严格校验不得触碰 Bootloader 区）
+    pub fn page_erase_protected(&mut self, page_idx: u8, bootloader_addr: u16) -> Result<()> {
+        let target_addr = (page_idx as u32) * 512;
+        if target_addr >= bootloader_addr as u32 {
             return Err(FlasherError(format!(
-                "安全拦截：禁止擦除电调 Bootloader 页 {}！",
-                page_idx
+                "安全拦截：禁止擦除电调 Bootloader 页 {} (地址 0x{:04X} >= 0x{:04X})！",
+                page_idx, target_addr, bootloader_addr
             )));
         }
         let _ = self.exchange(CMD_DEVICE_PAGE_ERASE, (page_idx as u16) << 8, &[page_idx])?;
         Ok(())
     }
 
-    /// 写入电调 Flash 数据（自动按 128 字节分包，严禁触碰 >= 0x1C00 Bootloader 区）
-    pub fn write_flash(&mut self, start_addr: u16, data: &[u8]) -> Result<()> {
-        if (start_addr as usize) + data.len() > 0x1C00 {
+    /// 擦除 512 字节 Flash 页 (EFM8BB21/BB10 页索引: page_idx = addr / 512)
+    pub fn page_erase(&mut self, page_idx: u8) -> Result<()> {
+        self.page_erase_protected(page_idx, 0x1C00)
+    }
+
+    /// 写入电调 Flash 数据（自动按 128 字节分包，严禁触碰 Bootloader 区）
+    pub fn write_flash_protected(
+        &mut self,
+        start_addr: u16,
+        data: &[u8],
+        bootloader_addr: u16,
+    ) -> Result<()> {
+        if (start_addr as usize) + data.len() > bootloader_addr as usize {
             return Err(FlasherError(format!(
-                "安全拦截：写入地址 0x{:04X}+{} 超出安全区 (0x1C00 为 Bootloader 保护界限)！",
+                "安全拦截：写入地址 0x{:04X}+{} 超出安全区 (0x{:04X} 为 Bootloader 保护界限)！",
                 start_addr,
-                data.len()
+                data.len(),
+                bootloader_addr
             )));
         }
         let mut offset = 0usize;
@@ -1562,6 +2140,11 @@ impl<'a> FourWayInterface<'a> {
             offset += chunk_len;
         }
         Ok(())
+    }
+
+    /// 写入电调 Flash 数据（自动按 128 字节分包，严禁触碰 >= 0x1C00 Bootloader 区）
+    pub fn write_flash(&mut self, start_addr: u16, data: &[u8]) -> Result<()> {
+        self.write_flash_protected(start_addr, data, 0x1C00)
     }
 
     pub fn reset_esc(&mut self, esc_idx: u8) -> Result<()> {
@@ -1581,6 +2164,7 @@ pub struct EncodedMelody {
     pub name: String,
     pub bpm: u32,
     pub note_count: usize,
+    pub pair_count: usize,
     pub truncated: bool,
     pub bytes: [u8; 128],
 }
@@ -1644,14 +2228,14 @@ pub const MELODY_PRESETS: &[MelodyPreset] = &[
     },
 ];
 
-/// 将标准 RTTTL 旋律字符串编码为 Bluejay 128 字节开机音乐区块 (`0x1A70..0x1AEF`)
+/// 将标准 RTTTL 旋律字符串编码为 Bluejay 128 字节开机音乐区块 (`0x1A70..0x1AEF` / BB51 `0x3070..0x30EF`)
 ///
 /// RTTTL 格式示例: `SuperMario:d=8,o=5,b=200:e6,e6,p,e6,p,c6,4e6,4g6`
-/// - `d=` 默认音符时值 (1/2/4/8/16/32)
-/// - `o=` 默认八度 (4..7)
-/// - `b=` 节拍 BPM (25..900)
-/// - 音符支持 `c, c#, d, d#, e, f, f#, g, g#, a, a#, b/h, p(休止符)` 与附点 `.`
-pub fn encode_rtttl_to_bluejay(rtttl: &str, gen_interval: u8) -> Result<EncodedMelody> {
+/// - `d=` 默认音符时值 (1/2/4/8/16/32/64)
+/// - `o=` 默认八度 (1..8)
+/// - `b=` 节拍 BPM (1..65535)
+/// - 音符支持 `c, c#, d, d#, e, f, f#, g, g#, a, a#, b/h, p(休止符)` 与多附点 `.`
+pub fn encode_rtttl_to_bluejay(rtttl: &str, _gen_interval: u8) -> Result<EncodedMelody> {
     let trimmed = rtttl.trim();
     if trimmed.is_empty() {
         return Err(FlasherError("RTTTL 旋律不能为空".into()));
@@ -1672,8 +2256,8 @@ pub fn encode_rtttl_to_bluejay(rtttl: &str, gen_interval: u8) -> Result<EncodedM
     };
 
     let mut default_dur: u32 = 4;
-    let mut default_oct: i32 = 5;
-    let mut bpm: u32 = 140;
+    let mut default_oct: i32 = 6;
+    let mut bpm: u32 = 63;
 
     for kv in def_part.split(',') {
         let item = kv.trim();
@@ -1700,8 +2284,8 @@ pub fn encode_rtttl_to_bluejay(rtttl: &str, gen_interval: u8) -> Result<EncodedM
                 let o: i32 = val
                     .parse()
                     .map_err(|_| FlasherError(format!("RTTTL 默认八度非法: o={}", val)))?;
-                if !(3..=8).contains(&o) {
-                    return Err(FlasherError(format!("RTTTL 八度范围需在 3..8 之间，收到: {}", o)));
+                if !(1..=8).contains(&o) {
+                    return Err(FlasherError(format!("RTTTL 八度范围需在 1..8 之间，收到: {}", o)));
                 }
                 default_oct = o;
             }
@@ -1709,8 +2293,8 @@ pub fn encode_rtttl_to_bluejay(rtttl: &str, gen_interval: u8) -> Result<EncodedM
                 let b: u32 = val
                     .parse()
                     .map_err(|_| FlasherError(format!("RTTTL BPM 非法: b={}", val)))?;
-                if !(25..=900).contains(&b) {
-                    return Err(FlasherError(format!("RTTTL BPM 范围需在 25..900 之间，收到: {}", b)));
+                if !(1..=65535).contains(&b) {
+                    return Err(FlasherError(format!("RTTTL BPM 范围需在 1..65535 之间，收到: {}", b)));
                 }
                 bpm = b;
             }
@@ -1721,15 +2305,17 @@ pub fn encode_rtttl_to_bluejay(rtttl: &str, gen_interval: u8) -> Result<EncodedM
     }
 
     // Bluejay EEPROM 旋律区块固定 128 字节：
-    // [0] = gen_length, [1] = gen_interval, [2..128] = 最多 63 组 (duration, pitch)
-    let mut bytes = [0xFFu8; 128];
-    let gen_length = (60_000.0_f64 / (bpm as f64 * 16.0))
-        .round()
-        .clamp(1.0, 255.0) as u8;
-    bytes[0] = gen_length;
-    bytes[1] = gen_interval.min(64);
+    // [0..2] = bpm (big-endian u16), [2] = default_oct, [3] = default_dur
+    // [4..128] = 最多 62 组 (Temp4: 脉冲数或休止毫秒数, Temp3: 音高脉宽或 0 表示休止)
+    let mut bytes = [0x00u8; 128];
+    bytes[0] = ((bpm >> 8) & 0xFF) as u8;
+    bytes[1] = (bpm & 0xFF) as u8;
+    bytes[2] = default_oct as u8;
+    bytes[3] = default_dur as u8;
 
+    let beat_every_ms = 60_000.0_f64 / bpm as f64;
     let mut note_count = 0usize;
+    let mut pair_count = 0usize;
     let mut truncated = false;
 
     for (idx, raw_tok) in notes_part_owned.split(',').enumerate() {
@@ -1749,7 +2335,7 @@ pub fn encode_rtttl_to_bluejay(rtttl: &str, gen_interval: u8) -> Result<EncodedM
         let dur = if dur_val == 0 { default_dur } else { dur_val };
         if !matches!(dur, 1 | 2 | 4 | 8 | 16 | 32 | 64) {
             return Err(FlasherError(format!(
-                "第 {} 个音符 '{}' 时值非法 (需为 1/2/4/8/16/32)",
+                "第 {} 个音符 '{}' 时值非法 (需为 1/2/4/8/16/32/64)",
                 idx + 1,
                 tok
             )));
@@ -1791,18 +2377,18 @@ pub fn encode_rtttl_to_bluejay(rtttl: &str, gen_interval: u8) -> Result<EncodedM
             pos += 1;
         }
 
-        // 4. 可选八度数字与附点 '.'（兼容 8d#6. 与 8d#.6 两种常见写法）
+        // 4. 可选八度数字与附点 '.'（兼容 16g#3. / 8d#.6 / 2d.. 等标准与常见变体写法）
         let mut oct = default_oct;
-        let mut dotted = false;
+        let mut dot_count = 0usize;
         while pos < chars.len() {
             let ch = chars[pos];
             if ch == '.' {
-                dotted = true;
+                dot_count += 1;
             } else if ch.is_ascii_digit() {
                 oct = (ch as i32) - ('0' as i32);
-                if !(3..=8).contains(&oct) {
+                if !(1..=8).contains(&oct) {
                     return Err(FlasherError(format!(
-                        "第 {} 个音符 '{}' 八度越界 ({})",
+                        "第 {} 个音符 '{}' 八度越界 ({}，需在 1..8)",
                         idx + 1,
                         tok,
                         oct
@@ -1819,25 +2405,55 @@ pub fn encode_rtttl_to_bluejay(rtttl: &str, gen_interval: u8) -> Result<EncodedM
             pos += 1;
         }
 
-        // 计算 Bluejay 时长字节与音高周期字节
-        let raw_len = (64.0_f64 / dur as f64) * if dotted { 1.5 } else { 1.0 };
-        let dur_byte = raw_len.round().clamp(1.0, 255.0) as u8;
-        let pitch_byte = if is_pause {
-            0u8
-        } else {
-            let midi = (oct + 1) * 12 + semitone;
-            let freq = 440.0_f64 * 2.0_f64.powf((midi as f64 - 69.0) / 12.0);
-            (1_000_000.0_f64 / (freq * 16.0))
-                .round()
-                .clamp(1.0, 254.0) as u8
+        let dot_mult = match dot_count {
+            0 => 1.0,
+            1 => 1.5,
+            2 => 1.75,
+            3 => 1.875,
+            _ => 1.9375,
         };
+        let duration_ms = ((beat_every_ms * 4.0) / dur as f64) * dot_mult;
 
-        if note_count >= 63 {
+        if pair_count >= 62 {
             truncated = true;
             break;
         }
-        bytes[2 + note_count * 2] = dur_byte;
-        bytes[2 + note_count * 2 + 1] = pitch_byte;
+
+        if is_pause {
+            let mut rem_ms = duration_ms.round().max(1.0) as u32;
+            while rem_ms > 0 {
+                if pair_count >= 62 {
+                    truncated = true;
+                    break;
+                }
+                let chunk = rem_ms.min(255) as u8;
+                bytes[4 + pair_count * 2] = chunk;
+                bytes[4 + pair_count * 2 + 1] = 0;
+                pair_count += 1;
+                rem_ms -= chunk as u32;
+            }
+        } else {
+            // 与 bluejay-rtttl-parse 一致的频率与 Temp3 映射公式
+            let semitones_from_c4 = (oct - 4) * 12 + semitone;
+            let freq = 261.63_f64 * 2.0_f64.powf(semitones_from_c4 as f64 / 12.0);
+            let temp3 = (1_000_000.0_f64 / (freq * 24.72) - 399.3_f64 / 24.72)
+                .round()
+                .clamp(1.0, 255.0) as u8;
+            let pulses_needed = ((duration_ms * freq) / 1000.0).round().max(1.0) as u32;
+            let mut rem_pulses = pulses_needed;
+            while rem_pulses > 0 {
+                if pair_count >= 62 {
+                    truncated = true;
+                    break;
+                }
+                let chunk = rem_pulses.min(255) as u8;
+                bytes[4 + pair_count * 2] = chunk;
+                bytes[4 + pair_count * 2 + 1] = temp3;
+                pair_count += 1;
+                rem_pulses -= chunk as u32;
+            }
+        }
+
         note_count += 1;
     }
 
@@ -1845,16 +2461,11 @@ pub fn encode_rtttl_to_bluejay(rtttl: &str, gen_interval: u8) -> Result<EncodedM
         return Err(FlasherError("RTTTL 中未解析到任何有效音符".into()));
     }
 
-    // 写入结束标记 (0x00, 0x00)，剩余空间保持 0xFF
-    if note_count < 63 {
-        bytes[2 + note_count * 2] = 0x00;
-        bytes[2 + note_count * 2 + 1] = 0x00;
-    }
-
     Ok(EncodedMelody {
         name: melody_name,
         bpm,
         note_count,
+        pair_count,
         truncated,
         bytes,
     })
@@ -1882,7 +2493,7 @@ pub fn validate_melody_config(cfg: &BluejayMelodyConfig, esc_count: usize) -> Re
     }
 }
 
-/// 从 EEPROM (`0x1A00..0x1AFF`) 解码 Bluejay/BLHeli_S 电调信息（含是否已写入自定义开机音乐检测）
+/// 从 EEPROM (`0x1A00..0x1AFF` 或 BB51 `0x3000..0x30FF`) 解码 Bluejay/BLHeli_S 电调信息（含是否已写入自定义开机音乐检测）
 pub fn decode_esc_eeprom(index: u8, sig: u16, mode: u8, eeprom: &[u8]) -> EscInfo {
     let read_ascii = |start: usize, end: usize| -> String {
         if eeprom.len() < end {
@@ -1897,8 +2508,17 @@ pub fn decode_esc_eeprom(index: u8, sig: u16, mode: u8, eeprom: &[u8]) -> EscInf
         String::from_utf8_lossy(&clean).trim().to_string()
     };
 
-    let melody_gen_len = *eeprom.get(0x70).unwrap_or(&0xFF);
-    let has_custom_melody = melody_gen_len != 0x00 && melody_gen_len != 0xFF;
+    let get_or_default = |offset: usize, default_val: u8| -> u8 {
+        match eeprom.get(offset).copied() {
+            Some(v) if v != 0xFF => v,
+            _ => default_val,
+        }
+    };
+
+    let melody_hdr = *eeprom.get(0x70).unwrap_or(&0xFF);
+    let melody_first_dur = *eeprom.get(0x74).unwrap_or(&0x00);
+    let has_custom_melody =
+        melody_hdr != 0xFF && melody_first_dur != 0x00 && melody_first_dur != 0xFF;
 
     EscInfo {
         index,
@@ -1908,12 +2528,12 @@ pub fn decode_esc_eeprom(index: u8, sig: u16, mode: u8, eeprom: &[u8]) -> EscInf
         main_rev: *eeprom.first().unwrap_or(&0),
         sub_rev: *eeprom.get(1).unwrap_or(&0),
         layout_rev: *eeprom.get(2).unwrap_or(&0),
-        startup_power_min: *eeprom.get(3).unwrap_or(&105),
-        startup_power_max: *eeprom.get(4).unwrap_or(&115),
-        motor_direction: *eeprom.get(7).unwrap_or(&1),
-        demag: *eeprom.get(8).unwrap_or(&2),
-        timing: *eeprom.get(9).unwrap_or(&3),
-        temp_prot: *eeprom.get(0x11).unwrap_or(&7),
+        startup_power_min: get_or_default(0x04, 105),
+        startup_power_max: get_or_default(0x07, 115),
+        motor_direction: get_or_default(0x0B, 1),
+        demag: get_or_default(0x1F, 2),
+        timing: get_or_default(0x15, 3),
+        temp_prot: get_or_default(0x23, 7),
         has_custom_melody,
         layout_name: read_ascii(0x40, 0x50),
         mcu_name: read_ascii(0x50, 0x60),
@@ -1922,7 +2542,81 @@ pub fn decode_esc_eeprom(index: u8, sig: u16, mode: u8, eeprom: &[u8]) -> EscInf
     }
 }
 
-/// 将用户配置的 BluejayParams（含自定义开机音乐）合并进指定电调的 512 字节 EEPROM 页 (`0x1A00..0x1BFF`)
+/// 根据 MCU 规格解码 SiLabs (Bluejay/BLHeli_S) 或 ARM (AM32/BLHeli_32) 电调信息
+pub fn decode_esc_by_spec(
+    index: u8,
+    sig: u16,
+    input_pin: u8,
+    mode: u8,
+    spec: &EscMcuSpec,
+    eeprom: &[u8],
+) -> EscInfo {
+    if spec.is_silabs {
+        return decode_esc_eeprom(index, sig, mode, eeprom);
+    }
+
+    if spec.is_arm {
+        let is_am32_pin = matches!(input_pin, 0x02 | 0x06 | 0x14);
+        let raw_name: Vec<u8> = eeprom
+            .get(0x05..0x11)
+            .unwrap_or(&[])
+            .iter()
+            .copied()
+            .take_while(|&b| b != 0x00 && b != 0xFF)
+            .filter(|&b| b.is_ascii_graphic() || b == b' ')
+            .collect();
+        let am32_name = String::from_utf8_lossy(&raw_name).trim().to_string();
+
+        if is_am32_pin && !am32_name.is_empty() {
+            let melody_hdr = *eeprom.get(0x30).unwrap_or(&0xFF);
+            return EscInfo {
+                index,
+                detected: true,
+                signature: sig,
+                interface_mode: mode,
+                main_rev: *eeprom.get(0x03).unwrap_or(&0),
+                sub_rev: *eeprom.get(0x04).unwrap_or(&0),
+                layout_rev: *eeprom.get(0x01).unwrap_or(&0),
+                startup_power_min: *eeprom.get(0x19).unwrap_or(&100),
+                startup_power_max: *eeprom.get(0x19).unwrap_or(&100),
+                motor_direction: if *eeprom.get(0x11).unwrap_or(&0) != 0 { 2 } else { 1 },
+                demag: 2,
+                timing: *eeprom.get(0x17).unwrap_or(&3),
+                temp_prot: *eeprom.get(0x2B).unwrap_or(&7),
+                has_custom_melody: melody_hdr != 0x00 && melody_hdr != 0xFF,
+                layout_name: am32_name.clone(),
+                mcu_name: spec.name.to_string(),
+                firmware_name: format!("AM32 ({})", am32_name),
+                raw_eeprom: eeprom.to_vec(),
+            };
+        }
+
+        return EscInfo {
+            index,
+            detected: true,
+            signature: sig,
+            interface_mode: mode,
+            main_rev: 32,
+            sub_rev: 0,
+            layout_rev: 0,
+            startup_power_min: 105,
+            startup_power_max: 115,
+            motor_direction: 1,
+            demag: 2,
+            timing: 3,
+            temp_prot: 7,
+            has_custom_melody: false,
+            layout_name: spec.name.to_string(),
+            mcu_name: spec.name.to_string(),
+            firmware_name: "BLHeli_32 / ARM".to_string(),
+            raw_eeprom: eeprom.to_vec(),
+        };
+    }
+
+    decode_esc_eeprom(index, sig, mode, eeprom)
+}
+
+/// 将用户配置的 BluejayParams（含自定义开机音乐）合并进指定电调的 512 字节 EEPROM 页 (`0x1A00..0x1BFF` / BB51 `0x3000..0x31FF`)
 pub fn patch_bluejay_eeprom(
     existing_page: &[u8],
     esc_idx: usize,
@@ -1940,33 +2634,32 @@ pub fn patch_bluejay_eeprom(
         v
     };
 
-    // 按照 Bluejay EEPROM 内存映射更新参数（保留版本、Layout 0x40..0x4F、MCU 0x50..0x5F、Name 0x60..0x6F）
-    page[0x03] = params.startup_power_min;
-    page[0x04] = params.startup_power_max;
-    page[0x05] = params.rpm_power_slope.min(13);
+    // 按照 Bluejay / BLHeli_S EEPROM 内存映射更新参数（保留版本、Layout 0x40..0x4F、MCU 0x50..0x5F、Name 0x60..0x6F）
+    page[0x04] = params.startup_power_min;
     page[0x06] = params.pwm_dithering.min(5);
-    page[0x07] = params.motor_directions[esc_idx.min(7)] as u8;
-    page[0x08] = params.demag_compensation as u8;
-    page[0x09] = params.motor_timing as u8;
-    page[0x0D] = params.beep_strength.max(1);
-    page[0x0E] = params.beacon_strength.max(1);
-    page[0x0F] = params.beacon_delay.clamp(1, 5);
-    page[0x11] = params.temp_protection.min(7);
-    page[0x12] = if params.low_rpm_power_protect { 1 } else { 0 };
-    page[0x15] = if params.brake_on_stop { 1 } else { 0 };
+    page[0x07] = params.startup_power_max;
+    page[0x09] = params.rpm_power_slope.min(13);
+    page[0x0B] = params.motor_directions[esc_idx.min(7)] as u8;
+    // 保留/写入 BLHeli_S & Bluejay EEPROM 已初始化签名 0x55 0xAA
+    page[0x0D] = 0x55;
+    page[0x0E] = 0xAA;
+    page[0x15] = params.motor_timing as u8;
+    page[0x1B] = params.beep_strength.max(1);
+    page[0x1C] = params.beacon_strength.max(1);
+    page[0x1D] = params.beacon_delay.clamp(1, 5);
+    page[0x1F] = params.demag_compensation as u8;
+    page[0x23] = params.temp_protection.min(7);
+    page[0x24] = if params.low_rpm_power_protect { 1 } else { 0 };
+    page[0x27] = if params.brake_on_stop { 1 } else { 0 };
 
-    // 合并自定义开机音乐区 (EEPROM 0x1A70..0x1AEF，共 128 字节)
+    // 合并自定义开机音乐区 (EEPROM +0x70..+0xEF，共 128 字节)
     match params.melody.mode {
         BluejayMelodyMode::KeepExisting => {}
         BluejayMelodyMode::DefaultBeep => {
-            // 清除音乐头为 0x00 并以 0xFF 填充，使 Bluejay 恢复默认开机蜂鸣
+            // 清零全部 128 字节开机音乐区，使 Bluejay 跳过自定义旋律恢复静音/默认状态
             for b in &mut page[0x70..0xF0] {
-                *b = 0xFF;
+                *b = 0x00;
             }
-            page[0x70] = 0x00;
-            page[0x71] = 0x00;
-            page[0x72] = 0x00;
-            page[0x73] = 0x00;
         }
         BluejayMelodyMode::CustomShared => {
             let enc = encode_rtttl_to_bluejay(&params.melody.shared_rtttl, params.melody.gen_interval)?;
@@ -1976,10 +2669,8 @@ pub fn patch_bluejay_eeprom(
             let rtttl = params.melody.per_esc_rtttl[esc_idx.min(7)].trim();
             if rtttl.is_empty() {
                 for b in &mut page[0x70..0xF0] {
-                    *b = 0xFF;
+                    *b = 0x00;
                 }
-                page[0x70] = 0x00;
-                page[0x71] = 0x00;
             } else {
                 let enc = encode_rtttl_to_bluejay(rtttl, params.melody.gen_interval)?;
                 page[0x70..0xF0].copy_from_slice(&enc.bytes);
@@ -2098,7 +2789,7 @@ fn run_read_all_info(
                 index: i,
                 detected: true,
                 signature: 0xE8B2,
-                interface_mode: 0x04,
+                interface_mode: FOURWAY_MODE_SILABS_BLB,
                 main_rev: 0,
                 sub_rev: 19,
                 layout_rev: 33,
@@ -2155,86 +2846,126 @@ fn run_read_all_info(
         }
     };
 
-    // 1. 通过 MSP 读取飞控信息
-    let mut msp = MspClient::new(port.as_mut());
-    let fc_info = match msp.read_fc_info(&port_name) {
-        Ok(info) => {
-            emit(WorkerEvent::Log(
-                LogLevel::Success,
-                format!(
-                    "飞控已识别: {} {} | 目标板: {} | 电机数: {}",
-                    info.fc_variant, info.fc_version, info.target_name, info.motor_count
-                ),
-            ));
-            emit(WorkerEvent::FcInfoUpdated(info.clone()));
-            info
-        }
-        Err(e) => {
-            emit(WorkerEvent::Log(LogLevel::Error, format!("读取飞控信息失败: {}", e)));
-            emit(WorkerEvent::Finished {
-                ok: false,
-                summary: format!("读取飞控失败: {}", e),
-            });
-            return;
+    // 1. 通过 MSP 读取飞控信息（若上次异常中断导致飞控停留在 4-Way 模式，先尝试退出透传再重读）
+    let fc_info = {
+        let first_attempt = {
+            let mut msp = MspClient::new(port.as_mut());
+            msp.read_fc_info(&port_name)
+        };
+        match first_attempt {
+            Ok(info) => info,
+            Err(first_err) => {
+                emit(WorkerEvent::Log(
+                    LogLevel::Warn,
+                    "MSP 未响应，尝试退出残留的 4-Way 透传状态后重试...".into(),
+                ));
+                {
+                    let mut fwif = FourWayInterface::new(port.as_mut());
+                    let _ = fwif.exit();
+                }
+                thread::sleep(Duration::from_millis(250));
+                let _ = port.clear(ClearBuffer::All);
+                let mut msp = MspClient::new(port.as_mut());
+                match msp.read_fc_info(&port_name) {
+                    Ok(info) => info,
+                    Err(_) => {
+                        emit(WorkerEvent::Log(
+                            LogLevel::Error,
+                            format!("读取飞控信息失败: {}", first_err),
+                        ));
+                        emit(WorkerEvent::Finished {
+                            ok: false,
+                            summary: format!("读取飞控失败: {}", first_err),
+                        });
+                        return;
+                    }
+                }
+            }
         }
     };
+
+    emit(WorkerEvent::Log(
+        LogLevel::Success,
+        format!(
+            "飞控已识别: {} {} | 目标板: {} | 电机数: {}",
+            fc_info.fc_variant, fc_info.fc_version, fc_info.target_name, fc_info.motor_count
+        ),
+    ));
+    emit(WorkerEvent::FcInfoUpdated(fc_info.clone()));
 
     // 2. 进入 4-Way 透传读取全部电调信息
     emit(WorkerEvent::Log(
         LogLevel::Info,
         "正在进入 MSP 4-Way 透传模式读取电调固件与参数（请确保电调已通电）...".into(),
     ));
-    let esc_count = match msp.enter_4way_passthrough() {
-        Ok(n) => n,
-        Err(e) => {
-            emit(WorkerEvent::Log(LogLevel::Warn, format!("未能进入 4-Way 透传: {}", e)));
-            emit(WorkerEvent::Finished {
-                ok: true,
-                summary: format!(
-                    "已读取飞控 ({} {})，但电调未响应（请检查电池供电）",
-                    fc_info.fc_variant, fc_info.fc_version
-                ),
-            });
-            return;
+    let esc_count = {
+        let mut msp = MspClient::new(port.as_mut());
+        match msp.enter_4way_passthrough() {
+            Ok(n) => n,
+            Err(e) => {
+                emit(WorkerEvent::Log(LogLevel::Warn, format!("未能进入 4-Way 透传: {}", e)));
+                emit(WorkerEvent::Finished {
+                    ok: true,
+                    summary: format!(
+                        "已读取飞控 ({} {})，但电调未响应（请检查电池供电）",
+                        fc_info.fc_variant, fc_info.fc_version
+                    ),
+                });
+                return;
+            }
         }
     };
 
-    thread::sleep(Duration::from_millis(180));
+    // 必须等待足够时间让电调完成 DShot 信号丢失检测、高电平判定 (~150ms) 及 Bootloader 启动提示音
+    thread::sleep(Duration::from_millis(1200));
     let mut fwif = FourWayInterface::new(port.as_mut());
-    let _ = fwif.test_alive();
 
     let mut escs = Vec::new();
     for idx in 0..esc_count {
-        match fwif.init_esc(idx) {
-            Ok((sig, mode)) => match fwif.read_flash(0x1A00, 256) {
-                Ok(eeprom) => {
-                    let info = decode_esc_eeprom(idx, sig, mode, &eeprom);
-                    let melody_tag = if info.has_custom_melody { " | 🎵自定义音乐" } else { "" };
-                    emit(WorkerEvent::Log(
-                        LogLevel::Success,
-                        format!(
-                            "ESC {}: {} | Layout: {} | 名称: {}{}",
-                            idx + 1,
-                            info.version_string(),
-                            info.layout_name,
-                            info.firmware_name,
-                            melody_tag
-                        ),
-                    ));
-                    escs.push(info);
+        match fwif.init_esc_with_retry(idx, 5, Duration::from_millis(250)) {
+            Ok((sig, input_pin, mode)) => {
+                let spec = EscMcuSpec::from_init(sig, mode);
+                match fwif.read_flash(spec.eeprom_offset, spec.eeprom_read_len) {
+                    Ok(eeprom) => {
+                        let info = decode_esc_by_spec(idx, sig, input_pin, mode, &spec, &eeprom);
+                        let melody_tag = if info.has_custom_melody { " | 🎵自定义音乐" } else { "" };
+                        emit(WorkerEvent::Log(
+                            LogLevel::Success,
+                            format!(
+                                "ESC {}: {} | MCU: {} (0x{:04X}) | Layout: {} | 名称: {}{}",
+                                idx + 1,
+                                info.version_string(),
+                                spec.name,
+                                sig,
+                                info.layout_name,
+                                info.firmware_name,
+                                melody_tag
+                            ),
+                        ));
+                        escs.push(info);
+                    }
+                    Err(e) => {
+                        emit(WorkerEvent::Log(
+                            LogLevel::Warn,
+                            format!(
+                                "ESC {} (MCU: {}, 0x{:04X}) 读取 EEPROM 0x{:04X} 失败: {}",
+                                idx + 1,
+                                spec.name,
+                                sig,
+                                spec.eeprom_offset,
+                                e
+                            ),
+                        ));
+                        escs.push(EscInfo {
+                            index: idx,
+                            detected: false,
+                            signature: sig,
+                            interface_mode: mode,
+                            ..Default::default()
+                        });
+                    }
                 }
-                Err(e) => {
-                    emit(WorkerEvent::Log(
-                        LogLevel::Warn,
-                        format!("ESC {} 读取 EEPROM 失败: {}", idx + 1, e),
-                    ));
-                    escs.push(EscInfo {
-                        index: idx,
-                        detected: false,
-                        ..Default::default()
-                    });
-                }
-            },
+            }
             Err(e) => {
                 emit(WorkerEvent::Log(
                     LogLevel::Warn,
@@ -2252,6 +2983,12 @@ fn run_read_all_info(
     let _ = fwif.exit();
     emit(WorkerEvent::EscListUpdated(escs.clone()));
     let ok_count = escs.iter().filter(|e| e.detected).count();
+    if ok_count == 0 {
+        emit(WorkerEvent::Log(
+            LogLevel::Warn,
+            "提示：全部电调未响应 (ACK=0x0F)。请确认：1) 动力电池已接入并听到电调开机音；2) 遥控器已关闭（防止接收机信号干扰）；3) 电机协议为 DShot/PWM/OneShot 且信号/地线连接正常。".into(),
+        ));
+    }
     emit(WorkerEvent::Finished {
         ok: true,
         summary: format!(
@@ -2376,7 +3113,7 @@ fn run_auto_flash_pipeline(
                 index: i,
                 detected: true,
                 signature: 0xE8B2,
-                interface_mode: 0x04,
+                interface_mode: FOURWAY_MODE_SILABS_BLB,
                 main_rev: 0,
                 sub_rev: 21,
                 layout_rev: 33,
@@ -2449,32 +3186,83 @@ fn run_auto_flash_pipeline(
 
             // 若当前不在 DFU 模式且有串口，先通过 MSP 令飞控重启进入 Bootloader
             if !already_dfu && !active_port.is_empty() {
-                log(LogLevel::Info, "正在通过 MSP_REBOOT 命令使飞控进入 Bootloader...".into());
-                if let Ok(mut p) = serialport::new(&active_port, job.baud_rate)
+                log(
+                    LogLevel::Info,
+                    "正在通过 MSP_REBOOT (ROM Bootloader) 命令使飞控进入 Bootloader...".into(),
+                );
+                let reboot_res = match serialport::new(&active_port, job.baud_rate)
                     .timeout(Duration::from_millis(600))
                     .open()
                 {
-                    let mut msp = MspClient::new(p.as_mut());
-                    let _ = msp.reboot_to_bootloader();
+                    Ok(mut p) => {
+                        let res = {
+                            let mut msp = MspClient::new(p.as_mut());
+                            msp.reboot_to_bootloader()
+                        };
+                        drop(p);
+                        res
+                    }
+                    Err(e) => Err(FlasherError(format!("打开串口 {} 失败: {}", active_port, e))),
+                };
+
+                if let Err(e) = reboot_res {
+                    log(LogLevel::Error, format!("请求进入 Bootloader 失败: {}", e));
+                    set_step("bf_fw", StepState::Failed, &e.0);
+                    emit(WorkerEvent::Finished {
+                        ok: false,
+                        summary: format!("进入 Bootloader 失败: {}", e),
+                    });
+                    return;
                 }
-                // 等待 USB DFU 设备枚举（最多 6 秒）
+
+                // 等待 USB DFU 设备枚举（最多 8 秒）
                 if use_dfu {
                     log(LogLevel::Info, "等待 STM32/AT32 USB DFU 设备上线...".into());
+                    thread::sleep(Duration::from_millis(250));
                     let wait_start = Instant::now();
                     let mut found_dfu = false;
-                    while wait_start.elapsed() < Duration::from_secs(6) {
-                        if detect_dfu_device_info().is_some() {
+                    while wait_start.elapsed() < Duration::from_secs(8) {
+                        if cancel.load(Ordering::Relaxed) {
+                            set_step("bf_fw", StepState::Failed, "已取消");
+                            emit(WorkerEvent::Finished {
+                                ok: false,
+                                summary: "用户已取消等待 DFU 设备".into(),
+                            });
+                            return;
+                        }
+                        if let Some(dfu_info) = detect_dfu_device_info() {
+                            log(LogLevel::Success, format!("已检测到 DFU 设备: {}", dfu_info));
                             found_dfu = true;
                             break;
                         }
-                        thread::sleep(Duration::from_millis(300));
+                        thread::sleep(Duration::from_millis(250));
                     }
                     if !found_dfu && job.bf_flash_method == BfFlashMethod::Auto {
-                        log(
-                            LogLevel::Warn,
-                            "未检测到 USB DFU 设备，自动回退尝试 STM32 串口 Bootloader (AN3155)...".into(),
-                        );
-                        use_dfu = false;
+                        let port_still_present = serialport::available_ports()
+                            .map(|ports| ports.iter().any(|p| p.port_name == active_port))
+                            .unwrap_or(false);
+                        if port_still_present {
+                            log(
+                                LogLevel::Warn,
+                                format!(
+                                    "未检测到 USB DFU 设备且串口 {} 仍在线，尝试 STM32 串口 Bootloader (AN3155)...",
+                                    active_port
+                                ),
+                            );
+                            use_dfu = false;
+                        } else {
+                            let msg = format!(
+                                "串口 {} 已断开，但 8 秒内未枚举出 STM32/AT32 DFU 设备 (0483:DF11 / 2E3C:DF11)。请检查 USB 线缆或使用 ImpulseRC Driver Fixer 安装 WinUSB 驱动。",
+                                active_port
+                            );
+                            log(LogLevel::Error, msg.clone());
+                            set_step("bf_fw", StepState::Failed, "未检测到 DFU 设备");
+                            emit(WorkerEvent::Finished {
+                                ok: false,
+                                summary: msg,
+                            });
+                            return;
+                        }
                     }
                 }
             }
@@ -2642,15 +3430,13 @@ fn run_auto_flash_pipeline(
             }
         };
 
-        thread::sleep(Duration::from_millis(200));
+        thread::sleep(Duration::from_millis(1200));
         let mut fwif = FourWayInterface::new(port.as_mut());
-        let _ = fwif.test_alive();
 
         // Step 4: 刷新 Bluejay 固件
         if need_esc_fw {
             let esc_fw = job.esc_fw.as_ref().unwrap();
             set_step("esc_fw", StepState::Running, "正在逐颗擦写 Bluejay 固件");
-            let app_image = esc_fw.flatten_range(0x0000, 0x1A00); // 13 页 (0x0000..0x19FF)，严禁触碰 0x1C00 Bootloader
 
             for idx in 0..esc_count {
                 if cancel.load(Ordering::Relaxed) {
@@ -2667,7 +3453,7 @@ fn run_auto_flash_pipeline(
                     LogLevel::Info,
                     format!("ESC {}/{}: 正在初始化并校验型号...", idx + 1, esc_count),
                 );
-                let (sig, mode) = match fwif.init_esc(idx) {
+                let (sig, _input_pin, mode) = match fwif.init_esc_with_retry(idx, 5, Duration::from_millis(250)) {
                     Ok(v) => v,
                     Err(e) => {
                         let _ = fwif.exit();
@@ -2679,9 +3465,29 @@ fn run_auto_flash_pipeline(
                         return;
                     }
                 };
+                let spec = EscMcuSpec::from_init(sig, mode);
+                if !spec.is_silabs {
+                    let _ = fwif.exit();
+                    let err_msg = format!(
+                        "安全拦截！ESC {} 为 {} (mode=0x{:02X})，不支持刷写 SiLabs Bluejay 8位固件。",
+                        idx + 1,
+                        spec.name,
+                        mode
+                    );
+                    log(LogLevel::Error, err_msg.clone());
+                    set_step("esc_fw", StepState::Failed, "非 SiLabs 电调拦截");
+                    emit(WorkerEvent::Finished {
+                        ok: false,
+                        summary: err_msg,
+                    });
+                    return;
+                }
+
+                let app_len = spec.eeprom_offset as usize;
+                let app_image = esc_fw.flatten_range(0x0000, app_len);
 
                 // 先读取原 EEPROM，用于 Layout 防刷砖校验以及保留原参数
-                let old_eeprom = match fwif.read_flash(0x1A00, 512) {
+                let old_eeprom = match fwif.read_flash(spec.eeprom_offset, 512) {
                     Ok(v) => v,
                     Err(e) => {
                         let _ = fwif.exit();
@@ -2693,7 +3499,7 @@ fn run_auto_flash_pipeline(
                         return;
                     }
                 };
-                let old_info = decode_esc_eeprom(idx, sig, mode, &old_eeprom[..128]);
+                let old_info = decode_esc_eeprom(idx, sig, mode, &old_eeprom[..256.min(old_eeprom.len())]);
 
                 if job.enforce_esc_layout_check {
                     if let Some(ref hint) = esc_fw.detected_layout_hint {
@@ -2718,24 +3524,32 @@ fn run_auto_flash_pipeline(
                     }
                 }
 
-                // 逐页擦除应用区 0..13 (0x0000..0x19FF)
+                // 逐页擦除应用区
+                let app_pages = app_len / spec.page_size;
                 log(
                     LogLevel::Info,
-                    format!("ESC {}/{}: 正在擦除程序区 (13页) 并写入 Bluejay 固件...", idx + 1, esc_count),
+                    format!(
+                        "ESC {}/{}: 正在擦除程序区 ({} 页, {}) 并写入 Bluejay 固件...",
+                        idx + 1,
+                        esc_count,
+                        app_pages,
+                        spec.name
+                    ),
                 );
-                for page in 0..13u8 {
-                    if let Err(e) = fwif.page_erase(page) {
+                for page in 0..app_pages {
+                    let erase_idx = (page as u8).saturating_mul(spec.erase_page_multiplier);
+                    if let Err(e) = fwif.page_erase_protected(erase_idx, spec.bootloader_addr) {
                         let _ = fwif.exit();
                         set_step("esc_fw", StepState::Failed, &e.0);
                         emit(WorkerEvent::Finished {
                             ok: false,
-                            summary: format!("ESC {} 擦除页 {} 失败: {}", idx + 1, page, e),
+                            summary: format!("ESC {} 擦除页 {} 失败: {}", idx + 1, erase_idx, e),
                         });
                         return;
                     }
                 }
 
-                if let Err(e) = fwif.write_flash(0x0000, &app_image) {
+                if let Err(e) = fwif.write_flash_protected(0x0000, &app_image, spec.bootloader_addr) {
                     let _ = fwif.exit();
                     set_step("esc_fw", StepState::Failed, &e.0);
                     emit(WorkerEvent::Finished {
@@ -2764,8 +3578,8 @@ fn run_auto_flash_pipeline(
                     }
                 }
 
-                // 将新固件自带的 EEPROM 元数据（版本号、Layout、固件名）与原有设置合并写回 0x1A00
-                let new_eeprom_default = esc_fw.flatten_range(0x1A00, 512);
+                // 将新固件自带的 EEPROM 元数据（版本号、Layout、固件名）与原有设置合并写回 EEPROM 区
+                let new_eeprom_default = esc_fw.flatten_range(spec.eeprom_offset as u32, 512);
                 let mut merged_eeprom = old_eeprom.clone();
                 if merged_eeprom.len() < 512 {
                     merged_eeprom.resize(512, 0xFF);
@@ -2776,7 +3590,9 @@ fn run_auto_flash_pipeline(
                 if new_eeprom_default[0x40] != 0xFF {
                     merged_eeprom[0x40..0x70].copy_from_slice(&new_eeprom_default[0x40..0x70]);
                 }
-                if let Err(e) = fwif.page_erase(13) {
+                let eeprom_erase_page =
+                    ((spec.eeprom_offset as usize / spec.page_size) as u8).saturating_mul(spec.erase_page_multiplier);
+                if let Err(e) = fwif.page_erase_protected(eeprom_erase_page, spec.bootloader_addr) {
                     let _ = fwif.exit();
                     set_step("esc_fw", StepState::Failed, &e.0);
                     emit(WorkerEvent::Finished {
@@ -2785,7 +3601,7 @@ fn run_auto_flash_pipeline(
                     });
                     return;
                 }
-                if let Err(e) = fwif.write_flash(0x1A00, &merged_eeprom) {
+                if let Err(e) = fwif.write_flash_protected(spec.eeprom_offset, &merged_eeprom, spec.bootloader_addr) {
                     let _ = fwif.exit();
                     set_step("esc_fw", StepState::Failed, &e.0);
                     emit(WorkerEvent::Finished {
@@ -2796,6 +3612,9 @@ fn run_auto_flash_pipeline(
                 }
                 let _ = fwif.reset_esc(idx);
                 set_progress(0.55 + 0.25 * ((idx as f32 + 1.0) / esc_count as f32));
+            }
+            if need_esc_params {
+                thread::sleep(Duration::from_millis(800));
             }
             set_step("esc_fw", StepState::Done, "全部电调固件刷写成功");
         } else {
@@ -2825,16 +3644,35 @@ fn run_auto_flash_pipeline(
                     });
                     return;
                 }
-                if let Err(e) = fwif.init_esc(idx) {
+                let (sig, _input_pin, mode) = match fwif.init_esc_with_retry(idx, 5, Duration::from_millis(250)) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let _ = fwif.exit();
+                        set_step("esc_params", StepState::Failed, &e.0);
+                        emit(WorkerEvent::Finished {
+                            ok: false,
+                            summary: format!("ESC {} 初始化失败: {}", idx + 1, e),
+                        });
+                        return;
+                    }
+                };
+                let spec = EscMcuSpec::from_init(sig, mode);
+                if !spec.is_silabs {
                     let _ = fwif.exit();
-                    set_step("esc_params", StepState::Failed, &e.0);
+                    let err_msg = format!(
+                        "安全拦截！ESC {} 为 {} (mode=0x{:02X})，不支持写入 Bluejay EEPROM 参数。",
+                        idx + 1,
+                        spec.name,
+                        mode
+                    );
+                    set_step("esc_params", StepState::Failed, "非 SiLabs 电调拦截");
                     emit(WorkerEvent::Finished {
                         ok: false,
-                        summary: format!("ESC {} 初始化失败: {}", idx + 1, e),
+                        summary: err_msg,
                     });
                     return;
                 }
-                let old_page = match fwif.read_flash(0x1A00, 512) {
+                let old_page = match fwif.read_flash(spec.eeprom_offset, 512) {
                     Ok(p) => p,
                     Err(e) => {
                         let _ = fwif.exit();
@@ -2859,7 +3697,9 @@ fn run_auto_flash_pipeline(
                     }
                 };
 
-                if let Err(e) = fwif.page_erase(13) {
+                let eeprom_erase_page =
+                    ((spec.eeprom_offset as usize / spec.page_size) as u8).saturating_mul(spec.erase_page_multiplier);
+                if let Err(e) = fwif.page_erase_protected(eeprom_erase_page, spec.bootloader_addr) {
                     let _ = fwif.exit();
                     set_step("esc_params", StepState::Failed, &e.0);
                     emit(WorkerEvent::Finished {
@@ -2868,7 +3708,7 @@ fn run_auto_flash_pipeline(
                     });
                     return;
                 }
-                if let Err(e) = fwif.write_flash(0x1A00, &patched) {
+                if let Err(e) = fwif.write_flash_protected(spec.eeprom_offset, &patched, spec.bootloader_addr) {
                     let _ = fwif.exit();
                     set_step("esc_params", StepState::Failed, &e.0);
                     emit(WorkerEvent::Finished {
@@ -2903,7 +3743,7 @@ fn run_auto_flash_pipeline(
 
         let _ = fwif.exit();
         drop(port);
-        thread::sleep(Duration::from_millis(400));
+        thread::sleep(Duration::from_millis(800));
     } else {
         set_step("esc_fw", StepState::Skipped, "未勾选或未载入电调固件");
         set_step("esc_params", StepState::Skipped, "未勾选");
@@ -2920,13 +3760,16 @@ fn run_auto_flash_pipeline(
             emit(WorkerEvent::FcInfoUpdated(fc_info));
         }
         if let Ok(esc_count) = msp.enter_4way_passthrough() {
-            thread::sleep(Duration::from_millis(180));
+            thread::sleep(Duration::from_millis(1200));
             let mut fwif = FourWayInterface::new(port.as_mut());
             let mut escs = Vec::new();
             for idx in 0..esc_count {
-                if let Ok((sig, mode)) = fwif.init_esc(idx) {
-                    if let Ok(ee) = fwif.read_flash(0x1A00, 256) {
-                        escs.push(decode_esc_eeprom(idx, sig, mode, &ee));
+                if let Ok((sig, input_pin, mode)) =
+                    fwif.init_esc_with_retry(idx, 5, Duration::from_millis(250))
+                {
+                    let spec = EscMcuSpec::from_init(sig, mode);
+                    if let Ok(ee) = fwif.read_flash(spec.eeprom_offset, spec.eeprom_read_len) {
+                        escs.push(decode_esc_by_spec(idx, sig, input_pin, mode, &spec, &ee));
                     }
                 }
             }
@@ -4725,22 +5568,22 @@ impl FpvFlasherApp {
                         Ok(enc) => {
                             let trunc_warn = if enc.truncated {
                                 if zh {
-                                    " ⚠ 超出 63 音符上限，末尾已自动截断"
+                                    " ⚠ 超出 62 组脉冲上限，末尾已自动截断"
                                 } else {
-                                    " ⚠ Truncated to max 63 notes"
+                                    " ⚠ Truncated to max 62 pulse pairs"
                                 }
                             } else {
                                 ""
                             };
                             ui.label(
                                 egui::RichText::new(format!(
-                                    "✔ 解析通过 | 名称: {} | BPM: {} | 音符数: {}/63 | GenLen: {}{}",
-                                    enc.name, enc.bpm, enc.note_count, enc.bytes[0], trunc_warn
+                                    "✔ 解析通过 | 名称: {} | BPM: {} | 音符: {} | 数据段: {}/62{}",
+                                    enc.name, enc.bpm, enc.note_count, enc.pair_count, trunc_warn
                                 ))
                                 .small()
                                 .color(egui::Color32::from_rgb(52, 211, 153)),
                             );
-                            let preview_len = (2 + enc.note_count * 2).min(32);
+                            let preview_len = (4 + enc.pair_count * 2).min(32);
                             let hex_preview = enc.bytes[..preview_len]
                                 .iter()
                                 .map(|b| format!("{:02X}", b))
@@ -4823,8 +5666,8 @@ impl FpvFlasherApp {
                                     Ok(enc) => {
                                         ui.label(
                                             egui::RichText::new(format!(
-                                                "✔ {}/63 ({}bpm)",
-                                                enc.note_count, enc.bpm
+                                                "✔ {}音符/{}段 ({}bpm)",
+                                                enc.note_count, enc.pair_count, enc.bpm
                                             ))
                                             .small()
                                             .color(egui::Color32::from_rgb(52, 211, 153)),
@@ -4849,9 +5692,9 @@ impl FpvFlasherApp {
             ui.add_space(6.0);
             ui.label(
                 egui::RichText::new(if zh {
-                    "提示：标准 RTTTL 语法 `名称:d=默认时值,o=八度(4-7),b=BPM:音符序列`，例如 `8c,8e,8g,4c6`（p=休止符，#=升音，.=附点，最多 63 个音符）。"
+                    "提示：标准 RTTTL 语法 `名称:d=默认时值,o=八度(1-8),b=BPM:音符序列`，例如 `8c,8e,8g,4c6`（p=休止符，#=升音，.=附点，最多 62 组脉冲数据）。"
                 } else {
-                    "Tip: Standard RTTTL `Name:d=dur,o=oct,b=bpm:notes`, e.g. `8c,8e,8g,4c6` (p=pause, #=sharp, .=dotted, max 63 notes)."
+                    "Tip: Standard RTTTL `Name:d=dur,o=oct(1-8),b=bpm:notes`, e.g. `8c,8e,8g,4c6` (p=pause, #=sharp, .=dotted, max 62 pairs)."
                 })
                 .small()
                 .weak(),
@@ -5006,4 +5849,518 @@ fn main() -> eframe::Result<()> {
         native_options,
         Box::new(|cc| Ok(Box::new(FpvFlasherApp::new(cc)))),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serialport::{DataBits, FlowControl, Parity, StopBits};
+    use std::collections::VecDeque;
+    use std::io::{self, Read, Write};
+    use std::sync::{Arc, Mutex};
+
+    struct MockFourWayPort {
+        rx_queue: VecDeque<u8>,
+        tx_log: Arc<Mutex<Vec<u8>>>,
+        init_attempts_left_before_ok: usize,
+        timeout: Duration,
+    }
+
+    impl MockFourWayPort {
+        fn new(init_failures: usize) -> Self {
+            Self {
+                rx_queue: VecDeque::new(),
+                tx_log: Arc::new(Mutex::new(Vec::new())),
+                init_attempts_left_before_ok: init_failures,
+                timeout: Duration::from_millis(200),
+            }
+        }
+
+        fn push_fourway_reply(&mut self, cmd: u8, addr: u16, params: &[u8], ack: u8) {
+            let mut resp = Vec::with_capacity(8 + params.len());
+            resp.push(FOURWAY_REMOTE_ESC);
+            resp.push(cmd);
+            resp.push((addr >> 8) as u8);
+            resp.push((addr & 0xFF) as u8);
+            let p = if params.is_empty() { &[0x00][..] } else { params };
+            resp.push(if p.len() == 256 { 0 } else { p.len() as u8 });
+            resp.extend_from_slice(p);
+            resp.push(ack);
+            let crc = crc16_xmodem(&resp);
+            resp.push((crc >> 8) as u8);
+            resp.push((crc & 0xFF) as u8);
+            self.rx_queue.extend(resp);
+        }
+    }
+
+    impl Read for MockFourWayPort {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.rx_queue.is_empty() {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "no mock data"));
+            }
+            let n = buf.len().min(self.rx_queue.len());
+            for item in buf.iter_mut().take(n) {
+                *item = self.rx_queue.pop_front().unwrap();
+            }
+            Ok(n)
+        }
+    }
+
+    impl Write for MockFourWayPort {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.tx_log.lock().unwrap().extend_from_slice(buf);
+            if buf.len() >= 7 && buf[0] == FOURWAY_LOCAL_ESC {
+                let cmd = buf[1];
+                let addr = ((buf[2] as u16) << 8) | (buf[3] as u16);
+                if cmd == CMD_DEVICE_INIT_FLASH {
+                    if self.init_attempts_left_before_ok > 0 {
+                        self.init_attempts_left_before_ok -= 1;
+                        self.push_fourway_reply(cmd, addr, &[0, 0, 0, 0], ACK_D_GENERAL_ERROR);
+                    } else {
+                        self.push_fourway_reply(cmd, addr, &[0xB2, 0xE8, 0x05, FOURWAY_MODE_SILABS_BLB], ACK_OK);
+                    }
+                } else if cmd == CMD_INTERFACE_EXIT {
+                    self.push_fourway_reply(cmd, addr, &[0x00], ACK_OK);
+                }
+            }
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl SerialPort for MockFourWayPort {
+        fn name(&self) -> Option<String> {
+            Some("MOCK".to_string())
+        }
+        fn baud_rate(&self) -> serialport::Result<u32> {
+            Ok(115200)
+        }
+        fn data_bits(&self) -> serialport::Result<DataBits> {
+            Ok(DataBits::Eight)
+        }
+        fn flow_control(&self) -> serialport::Result<FlowControl> {
+            Ok(FlowControl::None)
+        }
+        fn parity(&self) -> serialport::Result<Parity> {
+            Ok(Parity::None)
+        }
+        fn stop_bits(&self) -> serialport::Result<StopBits> {
+            Ok(StopBits::One)
+        }
+        fn timeout(&self) -> Duration {
+            self.timeout
+        }
+        fn set_baud_rate(&mut self, _: u32) -> serialport::Result<()> {
+            Ok(())
+        }
+        fn set_data_bits(&mut self, _: DataBits) -> serialport::Result<()> {
+            Ok(())
+        }
+        fn set_flow_control(&mut self, _: FlowControl) -> serialport::Result<()> {
+            Ok(())
+        }
+        fn set_parity(&mut self, _: Parity) -> serialport::Result<()> {
+            Ok(())
+        }
+        fn set_stop_bits(&mut self, _: StopBits) -> serialport::Result<()> {
+            Ok(())
+        }
+        fn set_timeout(&mut self, timeout: Duration) -> serialport::Result<()> {
+            self.timeout = timeout;
+            Ok(())
+        }
+        fn write_request_to_send(&mut self, _: bool) -> serialport::Result<()> {
+            Ok(())
+        }
+        fn write_data_terminal_ready(&mut self, _: bool) -> serialport::Result<()> {
+            Ok(())
+        }
+        fn read_clear_to_send(&mut self) -> serialport::Result<bool> {
+            Ok(false)
+        }
+        fn read_data_set_ready(&mut self) -> serialport::Result<bool> {
+            Ok(false)
+        }
+        fn read_ring_indicator(&mut self) -> serialport::Result<bool> {
+            Ok(false)
+        }
+        fn read_carrier_detect(&mut self) -> serialport::Result<bool> {
+            Ok(false)
+        }
+        fn bytes_to_read(&self) -> serialport::Result<u32> {
+            Ok(self.rx_queue.len() as u32)
+        }
+        fn bytes_to_write(&self) -> serialport::Result<u32> {
+            Ok(0)
+        }
+        fn clear(&self, _: ClearBuffer) -> serialport::Result<()> {
+            Ok(())
+        }
+        fn try_clone(&self) -> serialport::Result<Box<dyn SerialPort>> {
+            Err(serialport::Error::new(serialport::ErrorKind::Unknown, "not cloneable"))
+        }
+        fn set_break(&self) -> serialport::Result<()> {
+            Ok(())
+        }
+        fn clear_break(&self) -> serialport::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn init_esc_retries_after_ack_0x0f_and_succeeds() {
+        let mut port = MockFourWayPort::new(2);
+        let mut fwif = FourWayInterface::new(&mut port);
+        let (sig, pin, mode) = fwif
+            .init_esc_with_retry(0, 5, Duration::from_millis(1))
+            .expect("should succeed after transient ACK=0x0F");
+        assert_eq!(sig, 0xE8B2);
+        assert_eq!(pin, 0x05);
+        assert_eq!(mode, FOURWAY_MODE_SILABS_BLB);
+    }
+
+    #[test]
+    fn mcu_spec_selects_correct_eeprom_offsets() {
+        let bb21 = EscMcuSpec::from_init(0xE8B2, FOURWAY_MODE_SILABS_BLB);
+        assert_eq!(bb21.eeprom_offset, 0x1A00);
+        assert_eq!(bb21.page_size, 512);
+        assert_eq!(bb21.erase_page_multiplier, 1);
+
+        let bb51 = EscMcuSpec::from_init(0xE8B5, FOURWAY_MODE_SILABS_BLB);
+        assert_eq!(bb51.eeprom_offset, 0x3000);
+        assert_eq!(bb51.page_size, 2048);
+        assert_eq!(bb51.erase_page_multiplier, 4);
+        assert_eq!(bb51.bootloader_addr, 0xF000);
+
+        let arm = EscMcuSpec::from_init(0x1F06, FOURWAY_MODE_ARM_BLB);
+        assert_eq!(arm.eeprom_offset, 0x7C00);
+        assert!(arm.is_arm);
+    }
+
+    #[test]
+    fn decode_and_patch_bluejay_eeprom_use_correct_offsets() {
+        let mut eeprom = vec![0xFFu8; 512];
+        eeprom[0x00] = 0;
+        eeprom[0x01] = 21;
+        eeprom[0x02] = 208;
+        eeprom[0x04] = 105;
+        eeprom[0x06] = 3;
+        eeprom[0x07] = 115;
+        eeprom[0x09] = 9;
+        eeprom[0x0B] = 2; // Reversed
+        eeprom[0x0D] = 0x55;
+        eeprom[0x0E] = 0xAA;
+        eeprom[0x15] = 4; // MediumHigh timing
+        eeprom[0x1F] = 3; // High demag
+        eeprom[0x23] = 6; // Temp prot
+        eeprom[0x40..0x46].copy_from_slice(b"J-H-30");
+        eeprom[0x60..0x67].copy_from_slice(b"Bluejay");
+
+        let info = decode_esc_eeprom(0, 0xE8B2, FOURWAY_MODE_SILABS_BLB, &eeprom);
+        assert_eq!(info.motor_direction, 2);
+        assert_eq!(info.startup_power_min, 105);
+        assert_eq!(info.startup_power_max, 115);
+        assert_eq!(info.timing, 4);
+        assert_eq!(info.demag, 3);
+        assert_eq!(info.temp_prot, 6);
+        assert_eq!(info.layout_name, "J-H-30");
+        assert!(info.version_string().contains("Bluejay 0.21"));
+
+        let mut params = BluejayParams::default();
+        params.motor_directions[0] = MotorDirection::Reversed;
+        params.motor_timing = MotorTiming::High;
+        params.demag_compensation = DemagCompensation::Off;
+        let patched = patch_bluejay_eeprom(&eeprom, 0, &params).unwrap();
+        assert_eq!(patched[0x0B], MotorDirection::Reversed as u8);
+        assert_eq!(patched[0x0D], 0x55);
+        assert_eq!(patched[0x0E], 0xAA);
+        assert_eq!(patched[0x15], MotorTiming::High as u8);
+        assert_eq!(patched[0x1F], DemagCompensation::Off as u8);
+    }
+
+    #[test]
+    fn rtttl_accepts_high_bpm_and_low_default_octave() {
+        let rtttl = "Melody:b=960,o=2,d=4:8c4,8g3,8c4,8e4,8g4,8c5,8g4,16g#3.,8c4,8d#4,8g#4,8d#4,8g#4,8c5,8d#5,8g#5,8d#5,8d4,8f4,8a#4,8f4,8a#4,8d5,8f5,8d5,8f5,8a#5,8f5";
+        let enc = encode_rtttl_to_bluejay(rtttl, 4).expect("valid high-BPM RTTTL should parse");
+        assert_eq!(enc.name, "Melody");
+        assert_eq!(enc.bpm, 960);
+        assert_eq!(enc.note_count, 28);
+        assert_eq!(enc.pair_count, 28);
+        assert!(!enc.truncated);
+        // Header: [bpm_hi, bpm_lo, oct, dur]
+        assert_eq!(&enc.bytes[0..4], &[0x03, 0xC0, 2, 4]);
+        // First note 8c4: 261.63 Hz -> temp3=138, 31.25ms -> ~8 pulses
+        assert_eq!(enc.bytes[4], 8);
+        assert_eq!(enc.bytes[5], 138);
+        // Eighth note 16g#3.: 207.65 Hz -> temp3=179, 23.4375ms -> ~5 pulses
+        assert_eq!(enc.bytes[4 + 7 * 2], 5);
+        assert_eq!(enc.bytes[4 + 7 * 2 + 1], 179);
+
+        // Also test multi-dot and long pause splitting
+        let edge = encode_rtttl_to_bluejay("Test:d=4,o=5,b=120:1p,4d#.6,8c..5", 0)
+            .expect("dotted and long pause RTTTL should parse");
+        assert_eq!(edge.note_count, 3);
+        assert!(edge.pair_count >= 10);
+    }
+
+    #[test]
+    fn msp_reboot_sends_rom_bootloader_mode_1() {
+        struct MockMspRebootPort {
+            rx: VecDeque<u8>,
+            tx: Vec<u8>,
+            reject_all: bool,
+            timeout: Duration,
+        }
+        impl MockMspRebootPort {
+            fn push_msp_reply(&mut self, ok: bool, cmd: u8, payload: &[u8]) {
+                self.rx.push_back(b'$');
+                self.rx.push_back(b'M');
+                self.rx.push_back(if ok { b'>' } else { b'!' });
+                let sz = payload.len() as u8;
+                self.rx.push_back(sz);
+                self.rx.push_back(cmd);
+                let mut crc = sz ^ cmd;
+                for &b in payload {
+                    self.rx.push_back(b);
+                    crc ^= b;
+                }
+                self.rx.push_back(crc);
+            }
+        }
+        impl Read for MockMspRebootPort {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if self.rx.is_empty() {
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, "empty"));
+                }
+                let n = buf.len().min(self.rx.len());
+                for b in buf.iter_mut().take(n) {
+                    *b = self.rx.pop_front().unwrap();
+                }
+                Ok(n)
+            }
+        }
+        impl Write for MockMspRebootPort {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.tx.extend_from_slice(buf);
+                if buf.len() >= 6 && &buf[0..3] == b"$M<" && buf[4] == MSP_REBOOT {
+                    let mode = buf[5];
+                    if self.reject_all {
+                        self.push_msp_reply(false, MSP_REBOOT, &[]);
+                    } else {
+                        self.push_msp_reply(true, MSP_REBOOT, &[mode]);
+                    }
+                }
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        impl SerialPort for MockMspRebootPort {
+            fn name(&self) -> Option<String> { Some("MOCK".into()) }
+            fn baud_rate(&self) -> serialport::Result<u32> { Ok(115200) }
+            fn data_bits(&self) -> serialport::Result<DataBits> { Ok(DataBits::Eight) }
+            fn flow_control(&self) -> serialport::Result<FlowControl> { Ok(FlowControl::None) }
+            fn parity(&self) -> serialport::Result<Parity> { Ok(Parity::None) }
+            fn stop_bits(&self) -> serialport::Result<StopBits> { Ok(StopBits::One) }
+            fn timeout(&self) -> Duration { self.timeout }
+            fn set_baud_rate(&mut self, _: u32) -> serialport::Result<()> { Ok(()) }
+            fn set_data_bits(&mut self, _: DataBits) -> serialport::Result<()> { Ok(()) }
+            fn set_flow_control(&mut self, _: FlowControl) -> serialport::Result<()> { Ok(()) }
+            fn set_parity(&mut self, _: Parity) -> serialport::Result<()> { Ok(()) }
+            fn set_stop_bits(&mut self, _: StopBits) -> serialport::Result<()> { Ok(()) }
+            fn set_timeout(&mut self, t: Duration) -> serialport::Result<()> { self.timeout = t; Ok(()) }
+            fn write_request_to_send(&mut self, _: bool) -> serialport::Result<()> { Ok(()) }
+            fn write_data_terminal_ready(&mut self, _: bool) -> serialport::Result<()> { Ok(()) }
+            fn read_clear_to_send(&mut self) -> serialport::Result<bool> { Ok(false) }
+            fn read_data_set_ready(&mut self) -> serialport::Result<bool> { Ok(false) }
+            fn read_ring_indicator(&mut self) -> serialport::Result<bool> { Ok(false) }
+            fn read_carrier_detect(&mut self) -> serialport::Result<bool> { Ok(false) }
+            fn bytes_to_read(&self) -> serialport::Result<u32> { Ok(self.rx.len() as u32) }
+            fn bytes_to_write(&self) -> serialport::Result<u32> { Ok(0) }
+            fn clear(&self, _: ClearBuffer) -> serialport::Result<()> { Ok(()) }
+            fn try_clone(&self) -> serialport::Result<Box<dyn SerialPort>> {
+                Err(serialport::Error::new(serialport::ErrorKind::Unknown, "not cloneable"))
+            }
+            fn set_break(&self) -> serialport::Result<()> { Ok(()) }
+            fn clear_break(&self) -> serialport::Result<()> { Ok(()) }
+        }
+
+        let mut ok_port = MockMspRebootPort {
+            rx: VecDeque::new(),
+            tx: Vec::new(),
+            reject_all: false,
+            timeout: Duration::from_millis(100),
+        };
+        {
+            let mut msp = MspClient::new(&mut ok_port);
+            msp.reboot_to_bootloader().expect("MSP_REBOOT(1) should succeed");
+        }
+        // Frame: $ M < size=1 cmd=68 payload=1 checksum=68
+        assert_eq!(ok_port.tx, vec![b'$', b'M', b'<', 1, MSP_REBOOT, 1, 68]);
+
+        let mut err_port = MockMspRebootPort {
+            rx: VecDeque::new(),
+            tx: Vec::new(),
+            reject_all: true,
+            timeout: Duration::from_millis(100),
+        };
+        let mut msp = MspClient::new(&mut err_port);
+        assert!(msp.reboot_to_bootloader().is_err());
+    }
+
+    #[test]
+    fn parse_dfuse_memory_descriptor_parses_f405_and_at32() {
+        let f405 = parse_dfuse_memory_descriptor(
+            "@Internal Flash  /0x08000000/04*016Kg,01*064Kg,07*128Kg",
+            0,
+        )
+        .expect("STM32F405 DfuSe descriptor should parse");
+        assert_eq!(f405.name, "Internal Flash");
+        assert_eq!(f405.start_address, 0x0800_0000);
+        assert_eq!(f405.total_size, 1024 * 1024);
+        assert_eq!(f405.sectors.len(), 3);
+        assert_eq!(f405.sectors[0].num_pages, 4);
+        assert_eq!(f405.sectors[0].page_size, 16 * 1024);
+        assert_eq!(f405.sectors[1].start_address, 0x0801_0000);
+        assert_eq!(f405.sectors[1].page_size, 64 * 1024);
+        assert_eq!(f405.sectors[2].start_address, 0x0802_0000);
+        assert_eq!(f405.sectors[2].num_pages, 7);
+        assert_eq!(f405.sectors[2].page_size, 128 * 1024);
+        assert!(f405.sectors[2].writable);
+
+        let at32 = parse_dfuse_memory_descriptor(
+            "@Internal Flash   /0x08000000/08*04Ka,1000*04Kg",
+            0,
+        )
+        .expect("AT32 DfuSe descriptor should parse");
+        assert_eq!(at32.sectors.len(), 2);
+        assert_eq!(at32.total_size, (8 + 1000) * 4096);
+        assert!(!at32.sectors[0].writable);
+        assert!(at32.sectors[1].writable);
+    }
+
+    #[test]
+    fn apply_betaflight_diff_all_streams_quickly_via_cli_prompts() {
+        struct MockCliPort {
+            rx: VecDeque<u8>,
+            tx_buf: Vec<u8>,
+            sent_lines: Vec<String>,
+            timeout: Duration,
+        }
+        impl Read for MockCliPort {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if self.rx.is_empty() {
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, "empty"));
+                }
+                let n = buf.len().min(self.rx.len());
+                for b in buf.iter_mut().take(n) {
+                    *b = self.rx.pop_front().unwrap();
+                }
+                Ok(n)
+            }
+        }
+        impl Write for MockCliPort {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.tx_buf.extend_from_slice(buf);
+                while let Some(pos) = self.tx_buf.iter().position(|&b| b == b'\n') {
+                    let line_bytes: Vec<u8> = self.tx_buf.drain(..=pos).collect();
+                    let line = String::from_utf8_lossy(&line_bytes).trim().to_string();
+                    self.sent_lines.push(line.clone());
+                    if line == "#" {
+                        self.rx.extend(b"\r\nEntering CLI Mode, type 'exit' to return, or 'help'\r\n# ");
+                    } else if line == "save" {
+                        self.rx.extend(b"save\r\nSaving\r\nRebooting");
+                    } else if line == "set bad_cmd = 1" {
+                        self.rx.extend(b"set bad_cmd = 1\r\n###ERROR IN set: INVALID NAME###\r\n# ");
+                    } else {
+                        self.rx.extend(format!("{}\r\n# ", line).as_bytes());
+                    }
+                }
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        impl SerialPort for MockCliPort {
+            fn name(&self) -> Option<String> { Some("MOCK".into()) }
+            fn baud_rate(&self) -> serialport::Result<u32> { Ok(115200) }
+            fn data_bits(&self) -> serialport::Result<DataBits> { Ok(DataBits::Eight) }
+            fn flow_control(&self) -> serialport::Result<FlowControl> { Ok(FlowControl::None) }
+            fn parity(&self) -> serialport::Result<Parity> { Ok(Parity::None) }
+            fn stop_bits(&self) -> serialport::Result<StopBits> { Ok(StopBits::One) }
+            fn timeout(&self) -> Duration { self.timeout }
+            fn set_baud_rate(&mut self, _: u32) -> serialport::Result<()> { Ok(()) }
+            fn set_data_bits(&mut self, _: DataBits) -> serialport::Result<()> { Ok(()) }
+            fn set_flow_control(&mut self, _: FlowControl) -> serialport::Result<()> { Ok(()) }
+            fn set_parity(&mut self, _: Parity) -> serialport::Result<()> { Ok(()) }
+            fn set_stop_bits(&mut self, _: StopBits) -> serialport::Result<()> { Ok(()) }
+            fn set_timeout(&mut self, t: Duration) -> serialport::Result<()> { self.timeout = t; Ok(()) }
+            fn write_request_to_send(&mut self, _: bool) -> serialport::Result<()> { Ok(()) }
+            fn write_data_terminal_ready(&mut self, _: bool) -> serialport::Result<()> { Ok(()) }
+            fn read_clear_to_send(&mut self) -> serialport::Result<bool> { Ok(false) }
+            fn read_data_set_ready(&mut self) -> serialport::Result<bool> { Ok(false) }
+            fn read_ring_indicator(&mut self) -> serialport::Result<bool> { Ok(false) }
+            fn read_carrier_detect(&mut self) -> serialport::Result<bool> { Ok(false) }
+            fn bytes_to_read(&self) -> serialport::Result<u32> { Ok(self.rx.len() as u32) }
+            fn bytes_to_write(&self) -> serialport::Result<u32> { Ok(0) }
+            fn clear(&self, _: ClearBuffer) -> serialport::Result<()> { Ok(()) }
+            fn try_clone(&self) -> serialport::Result<Box<dyn SerialPort>> {
+                Err(serialport::Error::new(serialport::ErrorKind::Unknown, "not cloneable"))
+            }
+            fn set_break(&self) -> serialport::Result<()> { Ok(()) }
+            fn clear_break(&self) -> serialport::Result<()> { Ok(()) }
+        }
+
+        let mut cmds: Vec<String> = (0..158).map(|i| format!("set param_{} = {}", i, i)).collect();
+        cmds.push("set bad_cmd = 1".into());
+        let diff = LoadedDiffAll {
+            path: PathBuf::from("diff.txt"),
+            file_name: "diff.txt".into(),
+            raw_text: String::new(),
+            commands: cmds,
+            source_header: None,
+        };
+        let mut port = MockCliPort {
+            rx: VecDeque::new(),
+            tx_buf: Vec::new(),
+            sent_lines: Vec::new(),
+            timeout: Duration::from_millis(500),
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let logs = Arc::new(std::sync::Mutex::new(Vec::<(LogLevel, String)>::new()));
+        let logs_c = Arc::clone(&logs);
+
+        let started = Instant::now();
+        apply_betaflight_diff_all(
+            &mut port,
+            &diff,
+            &cancel,
+            &move |lvl, msg| logs_c.lock().unwrap().push((lvl, msg)),
+            &|_| {},
+        )
+        .expect("CLI diff apply should succeed");
+
+        assert!(started.elapsed() < Duration::from_millis(1000));
+        assert_eq!(port.timeout(), Duration::from_millis(500));
+        assert_eq!(port.sent_lines.first().map(String::as_str), Some("#"));
+        assert_eq!(port.sent_lines.last().map(String::as_str), Some("save"));
+        assert_eq!(port.sent_lines.len(), 161); // '#' + 159 commands + 'save'
+        let captured = logs.lock().unwrap();
+        assert!(captured.iter().any(|(l, m)| *l == LogLevel::Warn && m.contains("set bad_cmd = 1")));
+    }
+
+    #[test]
+    fn parse_msp_build_info_strips_trailing_binary_build_options() {
+        let mut raw = Vec::from(&b"Dec  8 202610:44:557434fc3"[..]);
+        raw.extend_from_slice(&[0x01, 0x10, 0x02, 0x10, 0x03, 0x10, 0x26, 0x40]);
+        assert_eq!(parse_msp_build_info(&raw), "Dec  8 2026 10:44:55 (7434fc3)");
+
+        let legacy = b"Sep 14 202412:30:00";
+        assert_eq!(parse_msp_build_info(legacy), "Sep 14 2024 12:30:00");
+    }
 }
