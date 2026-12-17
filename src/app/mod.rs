@@ -238,6 +238,13 @@ impl FpvFlasherApp {
     }
 
     pub(super) fn apply_theme(ctx: &egui::Context, dark: bool) {
+        let theme = if dark {
+            egui::Theme::Dark
+        } else {
+            egui::Theme::Light
+        };
+        ctx.set_theme(theme);
+
         let mut visuals = if dark {
             egui::Visuals::dark()
         } else {
@@ -254,7 +261,7 @@ impl FpvFlasherApp {
         visuals.widgets.inactive.rounding = egui::Rounding::same(6.0);
         visuals.widgets.hovered.rounding = egui::Rounding::same(6.0);
         visuals.widgets.active.rounding = egui::Rounding::same(6.0);
-        ctx.set_visuals(visuals);
+        ctx.set_visuals_of(theme, visuals);
     }
 
     pub(super) fn t<'a>(&self, zh_str: &'a str, en_str: &'a str) -> &'a str {
@@ -677,5 +684,37 @@ impl eframe::App for FpvFlasherApp {
         });
 
         self.render_safety_confirm_modal(ctx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn apply_theme_pins_explicit_theme_regardless_of_system_theme() {
+        let ctx = egui::Context::default();
+        FpvFlasherApp::apply_theme(&ctx, true);
+
+        let mut light_os_input = egui::RawInput::default();
+        light_os_input.system_theme = Some(egui::Theme::Light);
+        ctx.begin_pass(light_os_input);
+        let _ = ctx.end_pass();
+
+        assert_eq!(ctx.theme(), egui::Theme::Dark);
+        assert!(ctx.style().visuals.dark_mode);
+        assert_eq!(
+            ctx.style().visuals.panel_fill,
+            egui::Color32::from_rgb(17, 20, 26)
+        );
+
+        FpvFlasherApp::apply_theme(&ctx, false);
+        let mut dark_os_input = egui::RawInput::default();
+        dark_os_input.system_theme = Some(egui::Theme::Dark);
+        ctx.begin_pass(dark_os_input);
+        let _ = ctx.end_pass();
+
+        assert_eq!(ctx.theme(), egui::Theme::Light);
+        assert!(!ctx.style().visuals.dark_mode);
     }
 }
